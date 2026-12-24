@@ -58,6 +58,8 @@ body { height: 100vh; overflow: hidden; cursor: none; user-select: none; color: 
 #text h1.l { font-size: calc(3.2 * var(--u)); }
 #text p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #text .artist { margin-top: calc(.3 * var(--u)); font-size: calc(3 * var(--u)); font-weight: 600; }
+#text .made { margin-top: calc(.5 * var(--u)); font-size: calc(1.9 * var(--u)); color: var(--dim); }
+#text .made:empty { display: none; }
 #text .album { font-size: calc(2.3 * var(--u)); color: var(--dim); }
 
 #next { grid-area: next; display: flex; flex-direction: column; min-height: 0; }

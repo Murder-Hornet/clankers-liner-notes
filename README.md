@@ -102,14 +102,23 @@ changed. Settings lists any music files that cannot be read.
 **Songs** and **Albums** can be filtered by format, quality, length, genre and year, and sorted by any column.
 Play and Shuffle there use everything that matches, up to 1,000 songs.
 
-**Online information** comes from MusicBrainz (credits, band members, songwriters, release dates)
-and Wikipedia (biographies, album articles). Only artist names, album titles and public IDs are sent.
+**Online information** comes from MusicBrainz (credits, studios, band members, songwriters, release
+dates) and Wikipedia (biographies, personnel, recording details, album articles). Only artist names, album titles and public IDs are sent.
 MusicBrainz allows one request a second, so a large library takes hours the first time; whatever is
 playing goes first. You can turn this off in Settings.
 
-**Connections** links the playing song to the rest of your library: other recordings of it, bands
-that share members, and guest players or producers. Accuracy depends on MusicBrainz. Matches made on
-title alone are marked as such.
+**Who made it** on an album's page lists its studios, producers, engineers, session musicians and
+artwork, with the story of the recording where Wikipedia tells it. Click a name for that person's or
+studio's history and everything else in your library they worked on. The same facts show beside the
+playing song and on the TV screen. The server collects all this by itself, also for music you
+add later; it needs only internet access, no account and no AI service.
+
+**Connections** links the playing song, an album or an artist to the rest of your library: other
+recordings of a song, bands that share members, and shared players, producers, engineers and
+studios. People are only linked when MusicBrainz or Wikipedia identifies them, never by name
+alone, so gaps are possible. Songs matched on title alone are marked as such.
+
+**Lists**: drag a column's edge to resize it, or double-click the edge to reset the page's columns.
 
 ### Albums without proper names
 

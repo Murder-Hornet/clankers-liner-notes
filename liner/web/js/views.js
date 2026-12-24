@@ -38,14 +38,14 @@ export const itemMenu = (from, body, what, extra = []) => menu(from, [
   ...extra,
 ]);
 
-export function albumCard(a, { sub } = {}) {
+export function albumCard(a, { sub, line } = {}) {
   return h("article", { class: "card" },
     h("a", { href: `#/album/${a.id}`, class: "cover", "aria-label": `${a.title} by ${a.artist}` }, art(a.cover, 320)),
     h("button", {
       type: "button", class: "playbtn", "aria-label": `Play ${a.title}`, onclick: () => act("play", { album: a.id }),
     }, icon("play")),
     link(`/album/${a.id}`, a.title, "t"),
-    h("div", { class: "s" }, sub ?? [link(`/artist/${a.artist_id}`, a.artist, "quiet"), a.date && ` · ${year(a.date)}`, a.codecs === "DSD" && ` · ${albumQuality(a)}`]));
+    h("div", { class: "s" }, sub ?? [link(`/artist/${a.artist_id}`, a.artist, "quiet"), a.date && ` · ${year(a.date)}`, a.codecs === "DSD" && ` · ${albumQuality(a)}`]), line?.(a) && h("div", { class: "s did", title: line(a) }, line(a)));
 }
 export const grid = (items, opts) => h("div", { class: "grid" }, items.map(a => albumCard(a, opts)));
 const shelf = (title, items, opts) => items.length > 0 && h("section", {},
@@ -103,15 +103,82 @@ function table(columns, items, sort, onsort, row) {
       onclick: () => onsort(key, on ? (sort[1] === "asc" ? "desc" : "asc") : down ? "desc" : "asc"),
     }, label);
   };
+  const grips = new Map(columns.map(c => [c[0], h("span", {
+    class: "colgrip", role: "separator", tabindex: "0", "aria-orientation": "vertical", "aria-label": `Resize ${c[1]}`,
+    title: "Drag to resize, double-click to reset", "data-col": c[0],
+  })]));
   const by = columns.find(c => c[2] === "who"); // phones show the artist under the album, so its heading moves there too
   const body = h("tbody", {}, items.map(row));
   const el = h("div", { class: "list" }, h("table", {},
     h("thead", {}, h("tr", {}, h("th", { class: "pic" }, h("span", { class: "sr" }, "Cover")),
       columns.map(c => h("th", { class: c[2], scope: "col", "aria-sort": sort?.[0] === c[0] ? (sort[1] === "asc" ? "ascending" : "descending") : null },
-        heading(c), c[2] === "name" && by && h("span", { class: "under" }, heading(by)))),
+        heading(c), c[2] === "name" && by && h("span", { class: "under" }, heading(by)), grips.get(c[0]))),
       h("th", { class: "act" }, h("span", { class: "sr" }, "More")))), body));
   el.add = more => body.append(...more.map(row));
+  resizable(el, columns, grips);
   return el;
+}
+
+// Column widths are kept as proportions, per page, on this device. Until someone drags one, the stylesheet decides.
+const START = { name: 320, who: 190, alb: 210, year: 62, len: 82, num: 68, "num wide": 82, genre: 130, qual: 112, added: 118 };
+const widthsKey = () => `cols-${location.hash.slice(2).split(/[/?]/)[0] || "home"}`;
+function resizable(el, columns, grips) {
+  const heads = columns.map(c => ({ key: c[0], usual: START[c[2]] || 120, th: grips.get(c[0]).parentElement }));
+  const saved = () => { try { return JSON.parse(localStorage.getItem(widthsKey())) || {}; } catch { return {}; } };
+  const seen = () => heads.filter(x => x.th.offsetWidth);
+  const page = widthsKey();
+  const show = widths => {
+    const now = seen(), sum = now.reduce((s, x) => s + (widths[x.key] || x.usual), 0);
+    el.classList.toggle("sized", Object.keys(widths).length > 0);
+    now.forEach(x => x.th.style.setProperty("--w", `${((el.clientWidth - 100) * (widths[x.key] || x.usual) / sum).toFixed(1)}px`));
+    const last = now.at(-1);
+    heads.forEach(x => { grips.get(x.key).hidden = x === last; });
+  };
+  el.fit = () => { if (widthsKey() === page) show(saved()); };
+  new ResizeObserver(el.fit).observe(el);
+  const others = () => document.querySelectorAll(".list").forEach(x => x.fit?.());
+  // Moving an edge takes from the column on its other side, so the table never outgrows the page.
+  const begin = key => {
+    const now = seen(), i = now.findIndex(x => x.key === key), next = now[i + 1];
+    if (!next) return null;
+    const px = Object.fromEntries(now.map(x => [x.key, x.th.getBoundingClientRect().width])), a = px[key], b = px[next.key];
+    return by => {
+      const d = Math.min(Math.max(by, Math.min(0, 48 - a)), Math.max(0, b - 48));
+      px[key] = a + d;
+      px[next.key] = b - d;
+      show(px);
+      return () => {
+        const old = saved(), was = now.reduce((s, x) => s + (old[x.key] || x.usual), 0), is = now.reduce((s, x) => s + px[x.key], 0);
+        now.forEach(x => { old[x.key] = Math.round(px[x.key] * was / is * 10) / 10; });
+        localStorage.setItem(page, JSON.stringify(old));
+        others();
+      };
+    };
+  };
+  for (const [key, grip] of grips) {
+    grip.addEventListener("click", e => e.stopPropagation());
+    grip.addEventListener("dblclick", () => { localStorage.removeItem(page); others(); });
+    grip.addEventListener("keydown", e => {
+      const step = { ArrowLeft: -16, ArrowRight: 16 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      begin(key)?.(step)();
+    });
+    grip.addEventListener("pointerdown", e => {
+      const move = e.button === 0 && begin(key), from = e.clientX;
+      if (!move) return;
+      e.preventDefault();
+      grip.setPointerCapture(e.pointerId);
+      let done = null;
+      grip.classList.add("on");
+      grip.onpointermove = m => { done = move(m.clientX - from); };
+      grip.onpointerup = grip.onpointercancel = () => {
+        grip.classList.remove("on");
+        grip.onpointermove = grip.onpointerup = grip.onpointercancel = null;
+        done?.();
+      };
+    });
+  }
 }
 const tableRow = (columns, { path, pic, name, body, extra }) => a => h("tr", {
   onclick: e => { if (!e.target.closest("a, button")) go(path(a)); },
@@ -317,9 +384,101 @@ export async function album({ id }) {
           ["Look up online again", async () => { if (await act("refresh", { kind: "album", id: a.id })) toast("Looking it up"); }]]))),
     lists,
     a.about && h("section", {}, h("h2", {}, "About this album"), prose(a.about, a.about_url)),
-    a.credits.length > 0 && h("section", {}, h("h2", {}, "Credits"), h("dl", { class: "credits" },
-      a.credits.map(c => h("div", {}, h("dt", {}, c.person), h("dd", {}, c.role.replaceAll(",", ", ").replace(/ {2,}/g, " ")))))),
+    whoMadeIt(a),
+    a.story.length > 0 && h("section", {}, h("h2", {}, "The story behind it"), a.story.map(s =>
+      h("details", { class: "story" }, h("summary", {}, s.title), h("div", { class: "prose" }, s.text.split("\n").map(p => h("p", {}, p))))),
+      h("p", { class: "row small" }, h("a", { href: a.about_url, target: "_blank", rel: "noreferrer" }, "From Wikipedia"), h("span", { class: "dim" }, "CC BY-SA 4.0"))),
+    relatedTo("album", a.id),
     shelf(`More by ${a.artist}`, a.more, { sub: undefined }),
+  ];
+}
+
+// -- people, studios and connections -----------------------------------------
+
+const GROUPS = [["studio", "Studios"], ["producer", "Produced by"], ["engineer", "Engineering"], ["performer", "Musicians"],
+  ["arranger", "Arrangements"], ["art", "Artwork and more"]];
+const makerPath = (kind, id) => `/${kind === "studio" ? "studio" : "person"}/${id}`;
+const spaced = s => (s || "").replaceAll(",", ", ").replace(/ {2,}/g, " ");
+
+function whoMadeIt(a) {
+  if (!a.credits.length && !a.recorded) return null;
+  const from = new Set(a.credits.map(c => c.source));
+  if (a.recorded) from.add("Wikipedia");
+  const group = ([kind, label]) => {
+    const xs = a.credits.filter(c => c.kind === kind);
+    if (!xs.length) return null;
+    const one = c => h("div", {}, h("dt", {}, c.known ? link(makerPath(kind, c.id), c.person, "maker") : c.person),
+      h("dd", {}, kind === "studio" ? [c.role !== "recorded at" && h("span", {}, spaced(c.role).replaceAll(" at", "")), c.note && h("span", {}, c.note)].filter(Boolean).slice(0, 2).flatMap((x, i) => i ? [" · ", x] : [x]) : spaced(c.role)),
+      c.others > 0 && h("dd", { class: "also" }, link(makerPath(kind, c.id), `On ${count(c.others, "more album")} here`)));
+    const first = xs.slice(0, 18), rest = xs.slice(18), dl = h("dl", { class: "credits" }, first.map(one));
+    const more = rest.length > 0 && h("button", { type: "button", class: "textbtn", onclick: () => { dl.append(...rest.map(one)); more.remove(); } }, `Show ${rest.length} more`);
+    return h("div", { class: "crew" }, h("h3", {}, label), dl, more);
+  };
+  return h("section", {}, h("h2", {}, "Who made it"), a.recorded && h("p", { class: "recorded" }, `Recorded ${/^((early|mid|late)[- ])?([a-z]+ )?\d{4}$/i.test(a.recorded) ? "in " : ""}${a.recorded.replace(/^(Early|Mid|Late)/, x => x.toLowerCase())}`),
+    GROUPS.map(group), h("p", { class: "dim small from" }, `Credits from ${[...from].join(" and ")}.`));
+}
+
+const sleeves = (albums, total, detail) => h("div", { class: "sleeves" }, albums.map(x => h("a", { class: "sleeve", href: `#/album/${x.id}` }, art(x.cover, 160),
+  h("span", {}, h("b", {}, x.title), h("small", {}, detail(x))))), total > albums.length && h("span", { class: "dim" }, `and ${total - albums.length} more`));
+
+function relatedRows(r) {
+  const covers = new Map();
+  for (const s of r.songs) covers.set(s.mine, [...(covers.get(s.mine) || []), s]);
+  const HERE = { studio: "", producer: "producer", engineer: "engineer" };
+  return [
+    ...r.members.map(m => h("div", { class: "rel" },
+      h("div", {}, link(`/artist/${m.artist_id}`, m.artist, "maker"), h("small", {}, `through ${m.via.slice(0, 4).map(v => v.person).join(", ")}${m.via.length > 4 ? ` and ${m.via.length - 4} more` : ""}`)),
+      sleeves(m.albums.slice(0, 8), m.albums.length, x => year(x.date)))),
+    ...r.people.map(p => h("div", { class: "rel" },
+      h("div", {}, link(makerPath(p.kind, p.id), p.name, "maker"), h("small", {}, spaced(p.here) || HERE[p.kind])),
+      sleeves(p.albums, p.total, x => p.kind === "studio" ? x.artist : `${x.artist} · ${spaced(x.role)}`))),
+    ...[...covers].map(([title, xs]) => h("div", { class: "rel" },
+      h("div", {}, h("b", {}, `“${title}”`), h("small", {}, "also recorded by")),
+      sleeves(xs.slice(0, 8).map(s => ({ id: s.album_id, cover: s.cover, title: s.artist, sub: s.album })), xs.length, x => x.sub))),
+  ];
+}
+let relatedNow = null;
+function relatedTo(kind, id) {
+  const box = h("section", { class: "related", hidden: true });
+  const load = async () => {
+    const r = await api(`${kind}s/${id}/connections`).catch(() => null);
+    if (!r) return;
+    const rows = relatedRows(r), all = box.dataset.all;
+    box.hidden = !rows.length && !r.elsewhere.length;
+    const list = h("div", {}, all ? rows : rows.slice(0, 8));
+    const more = !all && rows.length > 8 && h("button", { type: "button", class: "textbtn", onclick: () => { box.dataset.all = "1"; list.append(...rows.slice(8)); more.remove(); } }, `Show ${rows.length - 8} more`);
+    fill(box, h("h2", {}, "Connections in your library"), !rows.length && h("p", { class: "dim" }, "Nothing you own shares its people, studios or songs yet."), list, more,
+      r.elsewhere.length > 0 && h("details", { class: "story" }, h("summary", {}, "Related bands you don’t have"),
+        h("ul", { class: "plain wide" }, r.elsewhere.map(e => h("li", {}, h("b", {}, e.artist), h("small", {}, e.via.join(", ")))))));
+  };
+  relatedNow = { box, load };
+  load();
+  return box;
+}
+let relatedTimer;
+/** New credits arrived: other albums may now connect to the open page. */
+export function refreshRelated() {
+  clearTimeout(relatedTimer);
+  relatedTimer = setTimeout(() => { if (relatedNow?.box.isConnected) relatedNow.load(); }, 4000);
+}
+
+export async function maker({ id }) {
+  const w = await api(`who/${id}`), studio = w.kind === "studio";
+  const did = {};
+  for (const a of w.albums) for (const d of a.did) (did[d.kind] ||= []).push({ ...a, role: d.role });
+  const life = studio ? [w.begin && `opened ${year(w.begin)}`, w.end && `closed ${year(w.end)}`] : [w.begin && `born ${year(w.begin)}`, w.end && `died ${year(w.end)}`];
+  const label = { studio: "Made here", producer: "Produced", engineer: "Engineered", performer: "Played on", arranger: "Arranged", art: "Artwork and more" };
+  return [
+    h("header", { class: "hero" }, w.image && art(w.image, 640, studio ? "big photo" : "big round", ""),
+      h("div", {}, studio && h("p", { class: "meta" }, "Studio or venue"), h("h1", {}, w.name), w.note && h("p", { class: "by" }, w.note[0].toUpperCase() + w.note.slice(1)),
+        h("p", { class: "meta" }, [w.area, ...life, count(w.albums.length, "album") + " here"].filter(Boolean).join(" · ")),
+        w.artist && h("p", {}, link(`/artist/${w.artist.id}`, `See ${w.artist.name} as an artist`, "maker")))),
+    w.pending && h("p", { class: "dim" }, `Looking up more about ${studio ? "this place" : "them"}…`),
+    w.about && h("section", {}, h("h2", {}, studio ? "History" : "Biography"), prose(w.about, w.about_url)),
+    GROUPS.map(([kind]) => did[kind] && h("section", {}, h("h2", {}, label[kind]),
+      grid(did[kind], { sub: null, line: a => studio ? null : spaced(a.role) }))),
+    w.bands.length > 0 && h("section", {}, h("h2", {}, "Played in"), h("div", { class: "members" }, w.bands.map(who))),
+    !w.about && !w.pending && h("p", { class: "dim" }, `No article about ${studio ? "this place" : "them"} was found, so only the credits are shown.`),
   ];
 }
 
@@ -385,6 +544,7 @@ export async function artist({ id }) {
     a.bio && h("section", {}, h("h2", {}, "Biography"), prose(a.bio, a.bio_url)),
     a.members.length > 0 && h("section", {}, h("h2", {}, "Members"), h("div", { class: "members" }, a.members.map(who))),
     a.bands.length > 0 && h("section", {}, h("h2", {}, "Played in"), h("div", { class: "members" }, a.bands.map(who))),
+    relatedTo("artist", a.id),
   ];
 }
 
@@ -645,7 +805,7 @@ export async function settings() {
         s.errors?.length > 0 && h("details", {}, h("summary", {}, count(s.errors.length, "file needs attention", "files need attention")),
           h("ul", { class: "errors" }, s.errors.map(e => h("li", {}, h("span", { class: "path" }, e.path), h("small", {}, e.message)))))),
       h("section", {}, h("h2", {}, "Album and artist information"),
-        toggle("Look things up online", "Sends artist and album names to MusicBrainz and Wikipedia to fetch covers, credits and biographies.",
+        toggle("Look things up online", "Sends artist and album names to MusicBrainz and Wikipedia to fetch covers, credits, studios and biographies.",
           d.online, v => act("library/settings", { online: v })),
         d.online && d.enrich.done < d.enrich.total && h("p", { class: "dim" }, `Looked up ${d.enrich.done.toLocaleString()} of ${d.enrich.total.toLocaleString()} albums and artists. This runs slowly on purpose, to respect MusicBrainz limits.`)),
       receiverSection(draw, d.receiver_auto),

@@ -57,6 +57,17 @@ CREATE TABLE IF NOT EXISTS credits (
   track_id INTEGER, person_mbid TEXT, person TEXT, role TEXT, kind TEXT,
   PRIMARY KEY (track_id, person_mbid, role));
 CREATE INDEX IF NOT EXISTS credits_person ON credits(person_mbid);
+
+-- People and studios, and what they did on each album. `local` marks a bare name that
+-- nothing identifies, which therefore belongs to one album only.
+CREATE TABLE IF NOT EXISTS who (
+  id INTEGER PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, mbid TEXT, page TEXT, local TEXT,
+  note TEXT, about TEXT, about_url TEXT, image TEXT, begin TEXT, end TEXT, area TEXT, fetched_at REAL,
+  UNIQUE (kind, mbid), UNIQUE (kind, page), UNIQUE (kind, local));
+CREATE TABLE IF NOT EXISTS album_who (
+  album_id INTEGER NOT NULL REFERENCES albums(id) ON DELETE CASCADE, who_id INTEGER NOT NULL, kind TEXT NOT NULL,
+  role TEXT, songs INTEGER, source TEXT, PRIMARY KEY (album_id, who_id, kind));
+CREATE INDEX IF NOT EXISTS album_who_who ON album_who(who_id);
 CREATE TABLE IF NOT EXISTS works (
   mbid TEXT PRIMARY KEY, title TEXT, writers TEXT, versions TEXT, fetched_at REAL);
 
@@ -119,10 +130,14 @@ class Database:
             for table, column in (
                 ("tracks", "guessed INTEGER NOT NULL DEFAULT 0"),  # bits: 1 title, 2 artist, 4 album
                 ("albums", "identified TEXT"),  # how: tags, disc, lengths, name or manual
+                ("albums", "recorded TEXT"),
+                ("albums", "story TEXT"),  # JSON: sections of the Wikipedia article
             ):
                 have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
                 if column.split()[0] not in have:
                     c.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+                    if column == "story TEXT":  # look known albums up again for studios and credits
+                        c.execute("UPDATE albums SET enrich_state=NULL WHERE enrich_state='done'")
 
     @property
     def conn(self) -> sqlite3.Connection:

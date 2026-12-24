@@ -20,7 +20,7 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-from . import __version__
+from . import __version__, credits
 from .art import ArtStore
 from .db import Database, norm, norm_artist, norm_song
 from .identify import (
@@ -42,7 +42,7 @@ class Offline(Exception):
 class Web:
     """HTTP with per-host pacing and retry on overload."""
 
-    PACE = {"musicbrainz.org": 1.1}
+    PACE = {"musicbrainz.org": 1.1, "en.wikipedia.org": 1.0, "www.wikidata.org": 1.0}
 
     def __init__(self, stop: threading.Event):
         self._next: dict[str, float] = {}
@@ -69,9 +69,10 @@ class Web:
                 if e.code not in (429, 500, 502, 503, 504):
                     raise
                 log.debug("%s from %s, retrying", e.code, host)
+                asked = e.headers.get("Retry-After", "")
+                wait = max(min(15, 2 * 1.5 ** attempt), min(60, int(asked) if asked.isdigit() else 0))
                 with self._lock:
-                    self._next[host] = max(self._next[host],
-                                           time.monotonic() + min(15, 2 * 1.5 ** attempt))
+                    self._next[host] = max(self._next[host], time.monotonic() + wait)
         raise Offline(f"{host} is busy")
 
     def mb(self, path: str, **params):
@@ -123,7 +124,7 @@ class Enricher:
         jobs = [("album", t["album_id"]), ("artist", t["owner"])]
         if t["artist_id"] != t["owner"]:
             jobs.append(("artist", t["artist_id"]))
-        jobs += [("versions", track_id), ("bands", t["artist_id"])]
+        jobs += [("versions", track_id), ("bands", t["artist_id"]), ("crew", t["album_id"])]
         self._urgent = deque(jobs)
         self._wake.set()
 
@@ -170,6 +171,8 @@ class Enricher:
                           (state, time.time(), ref))
             elif kind == "person":
                 c.execute("INSERT OR REPLACE INTO people VALUES (?,?,?)", (ref, None, time.time()))
+            elif kind == "who":
+                c.execute("UPDATE who SET fetched_at=? WHERE id=?", (time.time(), ref))
         if kind in ("album", "artist"):
             self.notify(enriched={"kind": kind, "id": ref})
 
@@ -188,7 +191,7 @@ class Enricher:
                 kind, ref = self._urgent.popleft()
             except IndexError:
                 break
-            if kind in ("versions", "bands") or self._due(kind + "s", ref):
+            if kind not in ("album", "artist") or self._due(kind + "s", ref):
                 return kind, ref
         for kind in ("album", "artist"):
             if ref := self._due(kind + "s"):
@@ -196,7 +199,52 @@ class Enricher:
         person = self.db.value(
             "SELECT m.person_mbid FROM members m JOIN artists a ON a.mbid=m.band_mbid "
             "WHERE m.person_mbid NOT IN (SELECT mbid FROM people) LIMIT 1")
-        return ("person", person) if person else None
+        if person:
+            return "person", person
+        who = self.db.value("SELECT w.id FROM who w JOIN album_who a ON a.who_id=w.id WHERE w.fetched_at IS NULL "
+                            "AND w.local IS NULL GROUP BY w.id HAVING count(DISTINCT a.album_id)>1 LIMIT 1")
+        return ("who", who) if who else None
+
+    # -- people and studios --------------------------------------------------
+
+    def look_up(self, who: int):
+        """Someone opened this person's or studio's page."""
+        if ("who", who) not in self._urgent:
+            self._urgent.appendleft(("who", who))
+            self._wake.set()
+
+    def _do_crew(self, album_id: int):
+        """The people and studios behind what is playing, so their pages are ready."""
+        for r in self.db.all("SELECT DISTINCT w.id FROM who w JOIN album_who a ON a.who_id=w.id WHERE a.album_id=? "
+                             "AND w.fetched_at IS NULL AND w.local IS NULL AND a.kind IN ('studio','producer','engineer')"
+                             " LIMIT 10", album_id):
+            if self._stop.is_set() or self._urgent:
+                return
+            self._do_who(r["id"])
+
+    def _do_who(self, who: int):
+        w = self.db.one("SELECT * FROM who WHERE id=?", who)
+        if not w or w["fetched_at"] or w["local"]:
+            return
+        fields = {"fetched_at": time.time()}
+        title = w["page"]
+        data = w["mbid"] and self.web.mb(f"{'place' if w['kind'] == 'studio' else 'artist'}/{w['mbid']}", inc="url-rels")
+        if data:
+            span = data.get("life-span") or {}
+            if w["kind"] == "studio" or data.get("type") == "Person":  # a band is not "born"
+                fields.update(begin=span.get("begin"), end=span.get("end"))
+            fields.update(area=(data.get("area") or {}).get("name"),
+                          note=w["note"] or data.get("disambiguation") or None)
+            title = title or self._title(data.get("relations", []))
+        page = title and self._page(title)
+        if page:
+            fields.update(about=page["text"], about_url=page["url"])
+            raw = page["image"] and self.web.get(page["image"], binary=True)
+            if got := raw and self.art.add(raw):
+                fields["image"] = got[0]
+        with self.db.write() as c:
+            c.execute(f"UPDATE who SET {','.join(k + '=?' for k in fields)} WHERE id=?", (*fields.values(), who))
+        self.notify(enriched={"kind": w["kind"], "id": who})
 
     # -- albums ------------------------------------------------------------
 
@@ -213,7 +261,7 @@ class Enricher:
             how, release_id = self._identify(al, tracks)
         rel = release_id and self.web.mb(
             f"release/{release_id}",
-            inc="recordings+artist-credits+labels+release-groups+artist-rels+recording-level-rels"
+            inc="recordings+artist-credits+labels+release-groups+artist-rels+place-rels+recording-level-rels"
                 "+work-rels+work-level-rels+genres")
         if not rel:
             return self._mark("album", album_id, "nomatch")
@@ -246,12 +294,38 @@ class Enricher:
         if not al["cover"] or self.art.side(al["cover"]) < MIN_COVER:
             self._fetch_cover(al, rel["id"], group["id"])
         full = self.web.mb(f"release-group/{group['id']}", inc="url-rels")
-        page = full and self._wikipedia(full.get("relations", []))
+        title = full and self._title(full.get("relations", []))
+        page = title and self._page(title)
+        found, extra = {}, []
         if page:
             with self.db.write() as c:
                 c.execute("UPDATE albums SET about=?, about_url=? WHERE id=?",
                           (page["text"], page["url"], album_id))
+            found, extra, story = self._article(title)
+            with self.db.write() as c:
+                c.execute("UPDATE albums SET recorded=?, story=? WHERE id=?",
+                          (found.get("recorded"), json.dumps(story) if story else None, album_id))
+        with self.db.write() as c:
+            credits.save(c, album_id, extra)
         self._mark("album", album_id, "done")
+
+    def _article(self, title: str) -> tuple[dict, list[dict], list[dict]]:
+        """Recording dates, people, studios and the story, from an album's Wikipedia article."""
+        def ask(**q):
+            return self.web.get("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
+                {**q, "redirects": 1, "format": "json", "formatversion": 2})) or {}
+        raw = ask(action="parse", page=title, prop="wikitext").get("parse", {}).get("wikitext")
+        try:
+            found = credits.parse(raw or "")
+            if not found["album"]:
+                return {}, [], []
+            links = [p for _, p, _, _ in found["people"] if p] + [p for s in found["studios"] for p, _ in s["links"]]
+            extra = credits.settle(found, credits.identities(self.web, links))
+        except (KeyError, IndexError, ValueError, TypeError, AttributeError):
+            log.exception("reading the article %s", title)
+            return {}, [], []
+        text = (ask(action="query", prop="extracts", explaintext=1, titles=title).get("query", {}).get("pages") or [{}])[0]
+        return found, extra, credits.stories(text.get("extract") or "")
 
     def _tracks(self, album_id: int) -> list[dict]:
         return self.db.all("SELECT id, path, title, norm, disc, track, duration, artist, artist_id, "
@@ -348,7 +422,7 @@ class Enricher:
             raise ValueError("That is not a MusicBrainz release.")
         with self.db.write() as c:
             c.execute("UPDATE albums SET mb_release=?, identified='manual', enrich_state=NULL, "
-                      "original_date=NULL, date=NULL, label=NULL, genre=NULL, about=NULL, about_url=NULL,"
+                      "original_date=NULL, date=NULL, label=NULL, genre=NULL, about=NULL, about_url=NULL, recorded=NULL, story=NULL,"
                       " cover=CASE WHEN cover_source='online' THEN NULL ELSE cover END WHERE id=?",
                       (release, album_id))
         self._urgent.appendleft(("album", album_id))
@@ -453,7 +527,7 @@ class Enricher:
         placed = self._pair(rel, tracks)
         theirs = [(m["position"], t) for m in rel.get("media", []) for t in m.get("tracks", [])]
         used = set()
-        shared = [r for r in rel.get("relations", []) if r["target-type"] == "artist"]
+        shared = [r for r in rel.get("relations", []) if r["target-type"] in ("artist", "place")]
         for mine in tracks:
             def fit(x):
                 disc, t = x
@@ -486,15 +560,14 @@ class Enricher:
                               " DO UPDATE SET title=excluded.title, writers=excluded.writers",
                               (w["id"], w["title"], json.dumps(writers)))
                 elif r["target-type"] == "artist":
-                    kind = {"instrument": "performer", "vocal": "performer", "performer": "performer",
-                            "producer": "producer", "mix": "engineer",
-                            "engineer": "engineer"}.get(r["type"])
-                    if kind and r["artist"]["id"] != VARIOUS_MBID:
-                        attrs = [a for a in r.get("attributes", [])
-                                 if a not in ("additional", "guest", "solo")]
-                        role = ", ".join(attrs) or {"vocal": "vocals"}.get(r["type"], r["type"])
+                    did = credits.mb_role(r)
+                    if did and r["artist"]["id"] != VARIOUS_MBID:
                         c.execute("INSERT OR IGNORE INTO credits VALUES (?,?,?,?,?)",
-                                  (mine["id"], r["artist"]["id"], r["artist"]["name"], role, kind))
+                                  (mine["id"], r["artist"]["id"], r["artist"]["name"], did[1], did[0]))
+                elif r["target-type"] == "place" and (did := credits.mb_role(r)):
+                    p = r["place"]
+                    c.execute("INSERT OR IGNORE INTO credits VALUES (?,?,?,?,?)",
+                              (mine["id"], p["id"], p["name"], did[1], "studio"))
             c.execute("UPDATE tracks SET mb_recording=coalesce(mb_recording,?), work_id=?, is_cover=? "
                       "WHERE id=?", (rec["id"], work, cover, mine["id"]))
             if top[1].get("artist-credit"):
@@ -621,6 +694,10 @@ class Enricher:
     # -- Wikipedia ---------------------------------------------------------
 
     def _wikipedia(self, relations: list[dict]) -> dict | None:
+        title = self._title(relations)
+        return title and self._page(title)
+
+    def _title(self, relations: list[dict]) -> str | None:
         url = {r["type"]: r["url"]["resource"] for r in relations if r.get("url")}
         title = None
         if "wikidata" in url:
@@ -632,8 +709,9 @@ class Enricher:
             title = (entity.get("sitelinks") or {}).get("enwiki", {}).get("title")
         elif "en.wikipedia.org/wiki/" in url.get("wikipedia", ""):
             title = urllib.parse.unquote(url["wikipedia"].rsplit("/wiki/", 1)[1])
-        if not title:
-            return None
+        return title
+
+    def _page(self, title: str) -> dict | None:
         data = self.web.get("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
             "action": "query", "prop": "extracts|pageimages|info", "exintro": 1, "explaintext": 1,
             "piprop": "thumbnail", "pithumbsize": 960, "inprop": "url", "redirects": 1,

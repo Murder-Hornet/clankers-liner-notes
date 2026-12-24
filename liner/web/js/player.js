@@ -349,24 +349,39 @@ function linksView() {
   if (!links) return h("p", { class: "empty" }, "Looking…");
   const c = links, names = xs => xs.length < 3 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`;
   const role = v => [v.roles, v.begin && `${year(v.begin)}–${year(v.end)}`].filter(Boolean).join(", ");
-  const empty = !c.count && !c.elsewhere.length && !c.recorded_by.length && !c.credits.length;
+  const empty = !c.count && !c.elsewhere.length && !c.recorded_by.length && !c.credits.length && !hasMaking(c.making);
   return [
     h("p", { class: "for" }, "For ", h("b", {}, t.title)),
     c.writers.length > 0 && h("p", { class: "dim" }, c.is_cover ? `A cover. Written by ${names(c.writers)}.` : `Written by ${names(c.writers)}.`),
     empty && h("p", { class: "empty" }, "No connections found yet. Clanker's Liner Notes checks MusicBrainz the first time a song plays, so more can appear in a moment."),
+    madeOf(c.making),
     c.versions.length > 0 && h("section", {}, h("h3", {}, "Other recordings of this song"),
       c.versions.map(v => mini(v, [v.artist, ` · ${v.album}`, !v.confirmed && " · same title, may be a different song"]))),
     c.members.map(m => h("section", {}, h("h3", {}, m.artist), h("p", { class: "dim" }, m.via.map(v => v.roles === "solo" ? `${v.person}’s own records` : `${v.person}${role(v) ? ` (${role(v)})` : ""}`).join("; ")),
       m.albums.map(a => mini(a, [year(a.date)])))),
     c.players.map(p => h("section", {}, h("h3", {}, p.person), h("p", { class: "dim" }, `${p.here.replaceAll(",", ", ").replace(/ {2,}/g, " ")} on this song`),
       p.albums.map(a => mini(a, `${a.artist} · ${a.role}`)))),
+    c.crew.map(p => h("section", {}, h("h3", {}, makerLink(p.kind, p)), h("p", { class: "dim" }, p.kind === "studio" ? "Also used for these albums" : `${p.here || p.kind} on this album`),
+      p.albums.slice(0, 5).map(a => mini(a, p.kind === "studio" ? a.artist : `${a.artist} · ${a.role}`)))),
     c.elsewhere.length > 0 && h("section", {}, h("h3", {}, "Related bands you don’t have"),
       h("ul", { class: "plain" }, c.elsewhere.map(e => h("li", {}, h("b", {}, e.artist), h("small", {}, names(e.via)))))),
     c.recorded_by.length > 0 && h("section", {}, h("h3", {}, "Also recorded by"),
       h("ul", { class: "plain" }, c.recorded_by.map(r => h("li", {}, h("b", {}, r.artist), h("small", {}, r.year))))),
     c.credits.length > 0 && h("section", {}, h("h3", {}, "On this recording"),
-      h("ul", { class: "plain" }, c.credits.map(r => h("li", {}, h("b", {}, r.person), h("small", {}, r.role))))),
+      h("ul", { class: "plain" }, c.credits.map(r => h("li", {}, h("b", {}, r.id ? makerLink(r.kind, r) : r.person), h("small", {}, r.role))))),
   ];
+}
+const makerLink = (kind, p) => h("a", { class: "maker", href: `#/${kind === "studio" ? "studio" : "person"}/${p.id}`, onclick: leave }, p.name || p.person);
+const hasMaking = m => !!m && !!(m.recorded || m.studio?.length || m.producer?.length || m.engineer?.length);
+/** Where, when and by whom the playing song was made. */
+function madeOf(m) {
+  if (!hasMaking(m)) return null;
+  const people = (label, xs, kind) => xs?.length > 0 && h("li", {}, h("small", {}, label),
+    h("span", {}, xs.flatMap((p, i) => [i > 0 && ", ", p.known ? makerLink(kind, p) : p.person])));
+  return h("section", {}, h("h3", {}, "How it was made"), h("ul", { class: "making" },
+    people("Studio", m.studio, "studio"), m.recorded && h("li", {}, h("small", {}, "Recorded"), h("span", {}, m.recorded)),
+    people("Producer", m.producer, "producer"), people("Engineer", m.engineer, "engineer")),
+  h("p", {}, h("a", { class: "maker", href: `#/album/${m.album_id}`, onclick: leave }, "Full credits and the story")));
 }
 
 // -- the unobtrusive card ----------------------------------------------------

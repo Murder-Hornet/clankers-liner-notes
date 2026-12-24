@@ -1,6 +1,6 @@
 // The now-playing screen for a monitor or TV. It only watches; nothing here can control playback.
 import { back, frame } from "./backdrop.js";
-import { current, on, position, store } from "./api.js";
+import { api, current, on, position, store } from "./api.js";
 import { fill, h, icon, khz, long, time } from "./ui.js";
 
 const ROWS = 12, PAUSED_FOR = 10 * 60e3;
@@ -25,7 +25,17 @@ function song(t) {
     const img = h("img", { alt: "", src: `/art/${t.cover}?s=1200`, "data-key": t.cover });
     img.decode().then(() => shown === key && fill($("cover"), img), () => shown === key && fill($("cover"), none()));
   }
-  fill($("text"), h("h1", {}, t.title), h("p", { class: "artist" }, t.artist), t.album && h("p", { class: "album" }, t.album));
+  fill($("text"), h("h1", {}, t.title), h("p", { class: "artist" }, t.artist), t.album && h("p", { class: "album" }, t.album), h("p", { class: "made" }));
+  made(t);
+}
+
+// One quiet line on where and by whom it was made.
+async function made(t) {
+  const m = await api(`tracks/${t.id}/making`).catch(() => null), el = $("text").querySelector(".made");
+  if (!m || !el || current()?.id !== t.id) return;
+  const names = xs => { const n = (xs || []).slice(0, 2).map(x => x.person); return n.join(" and "); };
+  const parts = [["Recorded at ", names(m.studio)], ["Produced by ", names(m.producer)], ["Engineered by ", names(m.engineer)]].filter(x => x[1]);
+  el.textContent = parts.slice(0, 2).map(x => x.join("")).join(" · ");
 }
 
 // The largest size that keeps the title on one line, or else the largest that shows all of it on two.
@@ -105,6 +115,8 @@ const drift = () => {
 };
 
 on("player", draw);
+let again;
+on("enriched", () => { clearTimeout(again); again = setTimeout(() => current() && made(current()), 1500); });
 addEventListener("resize", fit);
 document.fonts.ready.then(fit);
 on("online", () => { idle(); tick(); });

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 
+from .connections import crew
 from .db import Database
 
 _ALBUM = """SELECT al.id, al.title, al.cover, al.color, ar.name AS artist, al.artist_id,
@@ -132,11 +134,8 @@ class Library:
             "coalesce(t.track,9999), t.path", album_id)
         al["more"] = self.db.all(_ALBUM + " AND al.artist_id=? AND al.id<>? ORDER BY date",
                                  al["artist_id"], album_id) if al["artist"] != "Various Artists" else []
-        al["credits"] = self.db.all(
-            """SELECT person, group_concat(DISTINCT role) AS role, kind, count(DISTINCT track_id) AS n
-            FROM credits WHERE track_id IN (SELECT id FROM tracks WHERE album_id=?)
-            GROUP BY person_mbid, kind ORDER BY CASE kind WHEN 'performer' THEN 0 WHEN 'producer'
-            THEN 1 ELSE 2 END, n DESC LIMIT 60""", album_id)
+        al["credits"] = crew(self.db, album_id)
+        al["story"] = json.loads(al["story"] or "[]")
         return al
 
     def artists(self) -> list[dict]:

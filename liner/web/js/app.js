@@ -8,6 +8,7 @@ const routes = [
   [/^\/$/, views.home], [/^\/albums$/, views.albums], [/^\/album\/(?<id>\d+)$/, views.album],
   [/^\/artists$/, views.artists], [/^\/artist\/(?<id>\d+)$/, views.artist], [/^\/songs$/, views.songs],
   [/^\/playlists$/, views.playlists], [/^\/playlist\/(?<id>\d+)$/, views.playlist],
+  [/^\/(?:person|studio)\/(?<id>\d+)$/, views.maker],
   [/^\/search$/, views.search], [/^\/settings$/, views.settings],
 ];
 const scrolls = new Map();
@@ -73,4 +74,5 @@ on("scan", () => {
   if (wasRunning && !running && !/^#\/(settings|search)/.test(location.hash)) soon(100);
   wasRunning = running;
 });
-on("enriched", e => { if (location.hash === `#/${e.kind}/${e.id}`) soon(300); });
+on("enriched", e => { if (location.hash === `#/${e.kind}/${e.id}`) soon(300);
+  views.refreshRelated(e); });

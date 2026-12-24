@@ -15,7 +15,7 @@ from aiohttp import WSMsgType, web
 
 from . import __version__, receiver
 from .art import ArtStore
-from .connections import connections
+from .connections import connections, making, related, who
 from .db import Database
 from .enrich import Enricher
 from .library import Library
@@ -187,6 +187,10 @@ class App:
         get("/api/tracks/total", lambda q, m: L.tracks_total(q))
         get("/api/tracks/facets", lambda q, m: L.track_facets())
         get("/api/tracks/{id}/connections", lambda q, m: connections(self.db, m["id"]))
+        get("/api/albums/{id}/connections", lambda q, m: related(self.db, album=m["id"]))
+        get("/api/artists/{id}/connections", lambda q, m: related(self.db, artist=m["id"]))
+        get("/api/tracks/{id}/making", lambda q, m: making(self.db, m["id"]))
+        get("/api/who/{id}", lambda q, m: self._who(m["id"]))
         get("/api/search", lambda q, m: L.search(q.get("q", "")))
 
         get("/api/playlists", lambda q, m: L.playlists())
@@ -372,6 +376,12 @@ class App:
 
     async def _index(self, _):
         return web.FileResponse(WEB / "index.html")
+
+    def _who(self, ref: int):
+        w = who(self.db, ref)
+        if w and w["pending"] and self.db.get("online", True):
+            self.enricher.look_up(ref)
+        return w
 
     async def _display(self, _):
         return web.FileResponse(WEB / "display.html")
