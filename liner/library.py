@@ -222,7 +222,7 @@ class Library:
                 f"SELECT t.codec{source} AND t.codec IS NOT NULL GROUP BY t.codec ORDER BY count(*) DESC")],
             "genres": sorted(genres, key=str.casefold),
             **self.db.one(f"SELECT min({_SONG_YEAR}) AS first, max({_SONG_YEAR}) AS last{source} "
-                          f"AND {_SONG_YEAR}>0")}
+                          f"AND {_SONG_YEAR}>999")}
 
     def search(self, q: str) -> dict:
         words = re.findall(r"\w+", q, re.UNICODE)

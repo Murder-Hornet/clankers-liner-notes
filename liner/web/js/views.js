@@ -73,7 +73,6 @@ const albumQuality = a => {
   if (codecs.length > 1) return "Mixed";
   return codecs[0] === "MP3" ? "MP3" : quality({ codec: codecs[0], bits: a.bits, rate: a.rate });
 };
-const added = t => t ? new Date(t * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }) : "";
 
 // Columns: sort key, heading, class, cell, whether the first click sorts downwards.
 const ALBUM_COLUMNS = [
@@ -84,7 +83,6 @@ const ALBUM_COLUMNS = [
   ["tracks", "Songs", "num", a => a.tracks, true],
   ["genre", "Genre", "genre", a => a.genre],
   ["quality", "Quality", "qual", albumQuality, true],
-  ["added", "Added", "added", a => added(a.added_at), true],
 ];
 const ARTIST_COLUMNS = [
   ["name", "Artist", "name", a => link(`/artist/${a.id}`, a.name, "t")],
@@ -115,22 +113,26 @@ function table(columns, items, sort, onsort, row) {
         heading(c), c[2] === "name" && by && h("span", { class: "under" }, heading(by)), grips.get(c[0]))),
       h("th", { class: "act" }, h("span", { class: "sr" }, "More")))), body));
   el.add = more => body.append(...more.map(row));
+  el.classList.add("sized");
   resizable(el, columns, grips);
   return el;
 }
 
-// Column widths are kept as proportions, per page, on this device. Until someone drags one, the stylesheet decides.
-const START = { name: 320, who: 190, alb: 210, year: 62, len: 82, num: 68, "num wide": 82, genre: 130, qual: 112, added: 118 };
-const widthsKey = () => `cols-${location.hash.slice(2).split(/[/?]/)[0] || "home"}`;
+// Short columns get just the room they need; names share the rest and wrap when even that is not enough.
+// Dragged widths are kept per page, on this device.
+const SHORT = { year: 54, len: 88, "len song": 78, num: 68, "num wide": 78, qual: 112 };
+const SHARE = { name: 340, who: 210, alb: 260, genre: 110 };
+const widthsKey = () => `widths-${location.hash.slice(2).split(/[/?]/)[0] || "home"}`;
 function resizable(el, columns, grips) {
-  const heads = columns.map(c => ({ key: c[0], usual: START[c[2]] || 120, th: grips.get(c[0]).parentElement }));
+  const heads = columns.map(c => ({ key: c[0], short: c[2] in SHORT, usual: SHORT[c[2]] || SHARE[c[2]], th: grips.get(c[0]).parentElement }));
   const saved = () => { try { return JSON.parse(localStorage.getItem(widthsKey())) || {}; } catch { return {}; } };
   const seen = () => heads.filter(x => x.th.offsetWidth);
   const page = widthsKey();
   const show = widths => {
-    const now = seen(), sum = now.reduce((s, x) => s + (widths[x.key] || x.usual), 0);
-    el.classList.toggle("sized", Object.keys(widths).length > 0);
-    now.forEach(x => x.th.style.setProperty("--w", `${((el.clientWidth - 100) * (widths[x.key] || x.usual) / sum).toFixed(1)}px`));
+    const now = seen(), room = el.clientWidth - 100, want = x => widths[x.key] || x.usual;
+    const total = short => now.reduce((s, x) => s + (x.short === short ? want(x) : 0), 0);
+    const tight = Math.min(1, room * .7 / total(true)), rest = (room - total(true) * tight) / total(false);
+    now.forEach(x => x.th.style.setProperty("--w", `${(want(x) * (x.short ? tight : rest)).toFixed(1)}px`));
     const last = now.at(-1);
     heads.forEach(x => { grips.get(x.key).hidden = x === last; });
   };
@@ -143,13 +145,14 @@ function resizable(el, columns, grips) {
     if (!next) return null;
     const px = Object.fromEntries(now.map(x => [x.key, x.th.getBoundingClientRect().width])), a = px[key], b = px[next.key];
     return by => {
-      const d = Math.min(Math.max(by, Math.min(0, 48 - a)), Math.max(0, b - 48));
+      const d = Math.min(Math.max(by, Math.min(0, 40 - a)), Math.max(0, b - 40));
       px[key] = a + d;
       px[next.key] = b - d;
       show(px);
       return () => {
-        const old = saved(), was = now.reduce((s, x) => s + (old[x.key] || x.usual), 0), is = now.reduce((s, x) => s + px[x.key], 0);
-        now.forEach(x => { old[x.key] = Math.round(px[x.key] * was / is * 10) / 10; });
+        const old = saved(), names = now.filter(x => !x.short);
+        const was = names.reduce((s, x) => s + (old[x.key] || x.usual), 0), is = names.reduce((s, x) => s + px[x.key], 0);
+        now.forEach(x => { old[x.key] = Math.round(px[x.key] * (x.short ? 1 : was / is) * 10) / 10; });
         localStorage.setItem(page, JSON.stringify(old));
         others();
       };
@@ -553,10 +556,9 @@ const SONG_COLUMNS = [
   ["artist", "Artist", "who", artistLink],
   ["album", "Album", "alb", t => t.album_id && link(`/album/${t.album_id}`, t.album, "quiet")],
   ["year", "Year", "year", t => year(t.date), true],
-  ["duration", "Length", "len", t => time(t.duration), true],
+  ["duration", "Length", "len song", t => time(t.duration), true],
   ["genre", "Genre", "genre", t => t.genre],
   ["quality", "Format", "qual", quality, true],
-  ["added", "Added", "added", t => added(t.added_at), true],
 ];
 const LENGTHS = [["-180", "Under 3 min"], ["180-300", "3 to 5 min"], ["300-600", "5 to 10 min"], ["600-", "Over 10 min"]];
 const ALBUM_LENGTHS = [["-1800", "Under 30 min"], ["1800-2700", "30 to 45 min"], ["2700-3600", "45 to 60 min"], ["3600-", "Over an hour"]];
@@ -567,7 +569,7 @@ const FILTERS = ["q", "format", "quality", "genre", "from", "to", "length"];
  *  choices, so they survive going away and coming back. */
 function filtering({ page, query, columns, usualSort, facets: f, genres, lengths, hint, find, onchange }) {
   const state = Object.fromEntries([...query].filter(([k, v]) => v && (FILTERS.includes(k) || k === "sort" || k === "dir")));
-  const usual = key => columns.find(c => c[0] === key)?.[4] ? "desc" : "asc";
+  const usual = key => key === "added" || columns.find(c => c[0] === key)?.[4] ? "desc" : "asc";
   const sort = () => [state.sort || usualSort, state.dir || usual(state.sort || usualSort)];
   // What the server understands: a length range becomes two limits.
   const wanted = () => {
@@ -590,7 +592,7 @@ function filtering({ page, query, columns, usualSort, facets: f, genres, lengths
     oninput: e => { const v = e.target.value.replace(/\D/g, ""); if (v !== e.target.value) e.target.value = v; if (!v || v.length === 4) later({ [key]: v }); },
   });
   const order = h("select", { class: "order", "aria-label": "Sort by", onchange: e => set({ sort: e.target.value, dir: null }) },
-    columns.map(([key, label]) => h("option", { value: key, selected: key === sort()[0] }, `Sort: ${label}`)));
+    [...columns, ["added", "Newest here"]].map(([key, label]) => h("option", { value: key, selected: key === sort()[0] }, `Sort: ${label}`)));
   const clear = h("button", {
     type: "button", class: "textbtn", onclick: () => {
       clearTimeout(typing);
