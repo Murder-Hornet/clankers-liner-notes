@@ -27,11 +27,13 @@ function showSignal() {
   const o = s.output;
   const steps = [
     ["File", x.from, s.source.lossy ? "MP3 is lossy: some detail was discarded when the file was made." : "Lossless"],
+    sentAs(s.source) ? ["Player", `Compressed at ${khz(s.source.rate)}`, "Some detail is discarded to save data. No gain, normalization or crossfade."] :
     s.source.dsd ? ["Player", s.source.dop ? "DSD bits passed through untouched" : `Converted to ${khz(s.source.rate)} PCM`, s.source.dop ? "Carried as DoP, for a DAC that plays DSD" : "DSD needs a DAC that plays it. This conversion adds no gain or limiting; SACDs often sound quieter than CDs."] :
     ["Player", s.source.lossy ? "Decoded at 32-bit" : "Samples passed through untouched", "No gain, normalization, crossfade or resampling"],
     s.source.sent && ["Sent to", p.output?.speaker_name || "", sentAs(s.source) ? `${sentAs(s.source)} kbit/s, lossy, to use less data. You can change this under “Play on”.`
       : `${s.source.sent === "pcm" ? "Uncompressed" : "FLAC, lossless"}: the same samples arrive there.`],
     ["Output", p.output?.name || "", o.converted && !s.source.dsd ? "This output does not support the song’s format, so the audio is converted. You allowed this in the output settings."
+      : p.output?.id?.endsWith("|browser") ? "The browser and this device’s own mixer control the final format."
       : o.shared ? "The desktop mixer controls the final format and may resample."
         : `${khz(o.rate)}, ${o.bits}-bit${o.exact ? ". The hardware receives exactly what is in the file." : ""}`],
   ].filter(Boolean);

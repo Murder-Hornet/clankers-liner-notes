@@ -7,7 +7,7 @@ hand. You control it from a phone, a browser, or a Linux desktop app on any comp
 ![The Linux desktop app: albums on the left, and what is connected to the current song on the right](docs/screenshots/desktop-app.webp)
 
 - **Untouched audio:** gapless, and bit-perfect to the sound card for lossless files it can play. Reads FLAC, WAV, AIFF, MP3, Monkey's Audio, DSD and SACD images (DSD is converted unless your DAC takes it directly).
-- **Plays where you are:** on the server, on another computer through the desktop app, or on your phone, also away from home over your own VPN. Lossless, or Opus for slow connections.
+- **[Plays where you are](#play-it-where-you-are):** on the server, on the computer in front of you, or on your phone, also away from home over your own VPN or SSH tunnel. Lossless, or compressed with Opus for slow connections.
 - **Your files, properly identified:** by tags, disc, or the number and lengths of the tracks. Your music files are only ever read.
 - **Liner notes for everything:** producers, engineers, session musicians, studios and the story behind the record.
 - **Runs by itself:** everything is looked up by your own server from public sources. No account, no cloud, no AI service.
@@ -43,6 +43,20 @@ Albums and artists have connections too, and each album lists everyone who made 
 history and your other albums it had a hand in.
 
 ![Who made Let's Dance: studios, producers, engineers and musicians](docs/screenshots/credits.webp)
+
+### Play it where you are
+
+Send the music to the server's outputs, to the computer running the desktop app, or to your phone, and switch in the
+middle of a song. In the desktop app, this computer's own sound devices are listed first. Lossless streaming is
+bit-perfect on a direct output, just as it is on the server.
+
+![The Play on list in the desktop app: a USB DAC on this computer is chosen, with lossless sound quality, above the server's own outputs](docs/screenshots/play-on-desktop.webp)
+
+On a slow connection, choose Opus at 320, 192 or 128 kbit/s: 192 needs about 0.2 Mbit/s. Coming songs are fetched early to
+bridge short dropouts, and the signal path always tells you what was done to the sound.
+[How it works, and how much data it needs](#playing-on-another-computer-or-phone).
+
+![Three phone screens: choosing This phone with Opus 192, the player, and the signal path from a 24-bit FLAC file to the phone](docs/screenshots/play-on-phone.webp)
 
 ### On a phone
 

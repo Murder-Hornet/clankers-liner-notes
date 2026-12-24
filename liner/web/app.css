@@ -502,3 +502,4 @@ dialog > header { display: flex; align-items: center; justify-content: space-bet
 .pick .grow { flex: 1; text-align: left; }
 .rx input.short { width: 100px; flex: none; }
 .rx label b, .rx label small { display: block; }
+@media (max-width: 560px) { .toggle.choice { flex-wrap: wrap; } .toggle.choice > span, .toggle.choice > select { flex: 1 1 100%; } }

@@ -915,7 +915,7 @@ export async function pickOutput() {
   const draw = async () => {
     let list;
     try { list = await api("devices"); } catch (e) { return fill(body, h("p", {}, e.message)); }
-    const quality = d => h("div", { class: "sub" }, h("label", { class: "toggle" },
+    const quality = d => h("div", { class: "sub" }, h("label", { class: "toggle choice" },
       h("span", {}, h("b", {}, "Sound quality"), h("small", {}, "How the music travels from the server. Opus is lossy but needs far less data.")),
       h("select", { onchange: e => act("output/prefs", { id: d.id, transport: e.target.value }) },
         [["flac", "Lossless (FLAC)"], ["opus-320", "Opus 320 kbit/s"], ["opus-192", "Opus 192 kbit/s"], ["opus-128", "Opus 128 kbit/s"], !d.id.endsWith("|browser") && ["pcm", "Uncompressed"]]
