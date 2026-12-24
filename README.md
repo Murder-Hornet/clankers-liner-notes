@@ -6,7 +6,7 @@ browser, or a Linux desktop app on any computer on your network.
 
 ![The Linux desktop app: albums on the left, and what is connected to the current song on the right](docs/screenshots/desktop-app.webp)
 
-- **Untouched audio:** gapless and bit-perfect to the sound card, with FLAC, WAV, AIFF, MP3, DSD, SACD images and Monkey's Audio.
+- **Untouched audio:** gapless, and bit-perfect to the sound card for lossless files it can play. Reads FLAC, WAV, AIFF, MP3, Monkey's Audio, DSD and SACD images (DSD is converted unless your DAC takes it directly).
 - **Your files, properly identified:** by tags, disc, or the number and lengths of the tracks. Your music files are only ever read.
 - **Liner notes for everything:** producers, engineers, session musicians, studios and the story behind the record.
 - **Runs by itself:** everything is looked up by your own server from public sources. No account, no cloud, no AI service.
