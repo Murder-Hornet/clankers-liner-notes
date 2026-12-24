@@ -61,6 +61,9 @@ export const icon = name => h("span", {
 export const iconBtn = (name, label, onclick, cls = "") =>
   h("button", { type: "button", class: `ib ${cls}`, "aria-label": label, title: label, onclick }, icon(name));
 
+/** What was sent to another computer or phone, if the music plays there. */
+export const sentAs = i => i.sent === "opus" || i.sent === "mp3" ? `${i.sent === "mp3" ? "MP3" : "Opus"} ${i.kbps || ""}`.trim() : null;
+
 export const btn = (label, onclick, { ico, cls = "" } = {}) =>
   h("button", { type: "button", class: `btn ${cls}`, onclick }, ico && icon(ico), label);
 

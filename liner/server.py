@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -15,7 +17,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import __version__, receiver, transfer
+from . import __version__, parts, receiver, stream, transfer
 from .art import ArtStore
 from .connections import connections, making, related, who
 from .db import Database
@@ -52,6 +54,50 @@ def lan_address() -> str:
             return "127.0.0.1"
 
 
+class StreamCache:
+    """Songs prepared for phones and browsers. The oldest make room for new ones."""
+
+    TYPES = {"flac": "audio/flac", "opus": "audio/ogg", "mp3": "audio/mpeg"}
+
+    def __init__(self, root: Path, limit: int = 2 << 30):
+        self.root, self.limit = root, limit
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._few = asyncio.Semaphore(2)
+
+    async def prepare(self, track: int, path: str, device: dict, kind: str, mp3: bool) -> tuple[str, dict]:
+        try:
+            made = os.stat(parts.file(path)).st_mtime_ns
+        except OSError:
+            raise web.HTTPNotFound
+        key = hashlib.sha1(f"{track} {path} {made} {kind} {mp3}".encode()).hexdigest()
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            about = self.root / f"{key}.json"
+            if not (about.exists() and (self.root / key).exists()):
+                async with self._few:
+                    info = await asyncio.to_thread(self._make, key, path, device, kind, mp3)
+                about.write_text(json.dumps(info))
+            os.utime(self.root / key)
+            self._locks.pop(key, None)
+            return key, json.loads(about.read_text())
+
+    def _make(self, key, path, device, kind, mp3) -> dict:
+        self.root.mkdir(parents=True, exist_ok=True)
+        part = self.root / f"{key}.part"
+        try:
+            info = stream.to_file(path, device, kind, mp3, part)
+            part.replace(self.root / key)
+        finally:
+            part.unlink(missing_ok=True)
+        songs = sorted((f for f in self.root.iterdir() if not f.suffix), key=lambda f: f.stat().st_mtime, reverse=True)
+        used = 0
+        for i, f in enumerate(songs):
+            used += f.stat().st_size
+            if used > self.limit and i > 3:
+                f.unlink()
+                f.with_suffix(".json").unlink(missing_ok=True)
+        return info
+
+
 BACKGROUNDS = ("still", "record", "spectrum", "none")  # behind the now-playing screen
 
 
@@ -64,6 +110,7 @@ class App:
         self.displays: set[web.WebSocketResponse] = set()  # always-on screens; they only watch
         self._spectra: dict[int, bytes] = {}  # the last few songs
         self._analysing = asyncio.Lock()
+        self._cache = StreamCache(data / "stream-cache")
         self.db = Database(data / "liner.db")
         self.art = ArtStore(data / "art")
         self.library = Library(self.db)
@@ -126,6 +173,7 @@ class App:
             log.warning("LAN discovery is off: %s", e)
 
     async def shutdown(self, _):
+        self.player.speakers.hang_up()
         for ws in list(self.sockets):
             await ws.close()
 
@@ -224,7 +272,8 @@ class App:
         get("/api/devices", lambda q, m: P.devices())
         post("/api/output", lambda b, m: P.select_output(b["id"]))
         post("/api/output/prefs", lambda b, m: P.set_output_prefs(b["id"], **{
-            k: bool(b[k]) for k in ("allow_conversion", "volume_control", "dop") if k in b}))
+            k: bool(b[k]) for k in ("allow_conversion", "volume_control", "dop") if k in b},
+            **({"transport": str(b["transport"])} if "transport" in b else {})))
 
         get("/api/receiver", lambda q, m: {"receiver": R.snapshot(), "auto": R.auto})
         post("/api/receiver", lambda b, m: R.configure(b.get("host"), b.get("limit")))
@@ -242,6 +291,10 @@ class App:
         post("/api/refresh", lambda b, m: self.enricher.refresh(b["kind"], int(b["id"])))
 
         r.add_get("/ws", self.websocket)
+        r.add_get("/ws/speaker", P.speakers.websocket)
+        r.add_get("/api/tracks/{id}/stream", self._stream)
+        r.add_get("/api/tracks/{id}/prepare", self._prepare)
+        r.add_get("/stream/{key}", self._stream_file)
         r.add_get("/api/tracks/{id}/spectrum", self._spectrum)
         r.add_get("/art/{key}", self._art)
         r.add_get("/api/metadata/export", self._export)
@@ -321,6 +374,61 @@ class App:
                 raise ValueError("Unknown background.")
             self.db.set("display_background", b["display"])
             self.notify(display=b["display"])
+
+    async def _stream(self, request):
+        """A song for the desktop app that is playing it. See stream.py."""
+        try:
+            track, start = int(request.match_info["id"]), float(request.query.get("start", 0))
+        except ValueError:
+            raise web.HTTPNotFound
+        path = await asyncio.to_thread(self.db.value, "SELECT path FROM tracks WHERE id=?", track)
+        if not path or not os.path.exists(parts.file(path)):
+            raise web.HTTPNotFound
+        blocks = stream.send(path, self.player.device_config(), request.query.get("format", "flac"), start)
+        step = lambda: next(blocks, None)  # noqa: E731
+        resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream", "Cache-Control": "no-store"})
+        try:
+            try:
+                block = await asyncio.to_thread(step)
+            except (OSError, RuntimeError, ValueError) as e:
+                raise web.HTTPUnprocessableEntity(text=str(e))
+            await resp.prepare(request)
+            while block is not None:
+                await resp.write(block)
+                block = await asyncio.to_thread(step)
+            await resp.write_eof()
+        except (OSError, RuntimeError, ValueError) as e:
+            if not resp.prepared:
+                raise
+            log.info("stream of %s stopped: %s", track, e)  # the other side sees it is incomplete
+            if request.transport:
+                request.transport.abort()
+        finally:
+            await asyncio.to_thread(blocks.close)
+        return resp
+
+    async def _prepare(self, request):
+        """Make a song ready for a browser to play, and say where it is."""
+        q = request.query
+        path = await asyncio.to_thread(self.db.value, "SELECT path FROM tracks WHERE id=?",
+                                       int(request.match_info["id"]) if request.match_info["id"].isdigit() else -1)
+        if not path:
+            raise web.HTTPNotFound
+        kind = q.get("format", "")
+        try:
+            key, about = await self._cache.prepare(int(request.match_info["id"]), path, {"kind": "shared"}, kind, "mp3" in q)
+        except (OSError, RuntimeError, ValueError) as e:
+            raise web.HTTPUnprocessableEntity(text=str(e))
+        return web.json_response({"url": f"/stream/{key}", "source": about})
+
+    async def _stream_file(self, request):
+        key = request.match_info["key"]
+        about = self._cache.root / f"{key}.json"
+        if not re.fullmatch(r"[0-9a-f]{40}", key) or not about.exists():
+            raise web.HTTPNotFound
+        kind = json.loads(about.read_text())["sent"]
+        return web.FileResponse(self._cache.root / key, headers={
+            "Content-Type": StreamCache.TYPES[kind], "Cache-Control": "private, max-age=86400"})
 
     async def _spectrum(self, request):
         """See spectrum.py. One song at a time, and the last few are kept."""

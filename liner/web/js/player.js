@@ -1,6 +1,6 @@
 // Player bar, full-screen now playing, queue, connections and the pop-up card.
 import { act, api, current, on, position, setReceiver, store } from "./api.js";
-import { art, btn, dialog, fill, grip, h, icon, iconBtn, khz, menu, sortable, time, toast, year } from "./ui.js";
+import { art, btn, dialog, fill, grip, h, icon, iconBtn, khz, menu, sentAs, sortable, time, toast, year } from "./ui.js";
 import { addToPlaylist, artistLink, markPlaying, pickOutput, pref } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -12,10 +12,12 @@ let links = null, linksFor = null, dismissed = null, cardTimer = null;
 function signal(p) {
   const s = p.stream;
   if (!s) return null;
-  const { source: i, output: o } = s;
-  if (i.dsd) return { from: i.format, brief: i.format, state: i.dop ? "Bit-perfect" : "Converted", good: !!i.dop };
+  const { output: o } = s, i = { ...s.source, ...s.source.original }; // what the file is, however it was sent
+  const sent = sentAs(i);
+  if (i.dsd && !sent) return { from: i.format, brief: i.format, state: i.dop ? "Bit-perfect" : "Converted", good: !!i.dop };
   const brief = `${i.format} ${i.bits ? `${i.bits}/` : ""}${+(i.rate / 1000).toFixed(1)}`;
   const from = i.lossy ? `${i.format} ${khz(i.rate)}` : `${i.format} ${i.bits ? `${i.bits}-bit ` : ""}${khz(i.rate)}`;
+  if (sent) return { from: i.dsd ? i.format : from, brief: sent, state: "Compressed", good: false };
   const state = o.converted ? "Converted" : o.shared ? "Shared mixer" : o.exact ? (i.lossy ? "Direct" : "Bit-perfect") : "Direct";
   return { from, brief, state, good: !o.converted && !o.shared };
 }
@@ -27,10 +29,12 @@ function showSignal() {
     ["File", x.from, s.source.lossy ? "MP3 is lossy: some detail was discarded when the file was made." : "Lossless"],
     s.source.dsd ? ["Player", s.source.dop ? "DSD bits passed through untouched" : `Converted to ${khz(s.source.rate)} PCM`, s.source.dop ? "Carried as DoP, for a DAC that plays DSD" : "DSD needs a DAC that plays it. This conversion adds no gain or limiting; SACDs often sound quieter than CDs."] :
     ["Player", s.source.lossy ? "Decoded at 32-bit" : "Samples passed through untouched", "No gain, normalization, crossfade or resampling"],
+    s.source.sent && ["Sent to", p.output?.speaker_name || "", sentAs(s.source) ? `${sentAs(s.source)} kbit/s, lossy, to use less data. You can change this under “Play on”.`
+      : `${s.source.sent === "pcm" ? "Uncompressed" : "FLAC, lossless"}: the same samples arrive there.`],
     ["Output", p.output?.name || "", o.converted && !s.source.dsd ? "This output does not support the song’s format, so the audio is converted. You allowed this in the output settings."
       : o.shared ? "The desktop mixer controls the final format and may resample."
         : `${khz(o.rate)}, ${o.bits}-bit${o.exact ? ". The hardware receives exactly what is in the file." : ""}`],
-  ];
+  ].filter(Boolean);
   dialog("Signal path", h("ol", { class: "signal" }, steps.map(([a, b, c]) => h("li", {}, h("small", {}, a), h("b", {}, b), h("span", { class: "dim" }, c)))));
 }
 
@@ -194,7 +198,8 @@ function buildBar() {
         fill(text, ...(t ? [h("a", { class: "t", href: `#/album/${t.album_id}` }, t.title), h("div", { class: "s" }, artistLink(t))]
           : [h("span", { class: "t dim" }, "Nothing playing")]));
       }
-      out.lastChild.textContent = p.output?.name || "Choose output";
+      const place = p.output?.speaker && !p.output.id.endsWith("|browser") ? `${p.output.speaker_name}: ` : "";
+      out.lastChild.textContent = p.output ? place + p.output.name : "Choose output";
       out.title = `Playing on: ${p.output?.name || "not chosen"}`;
       out.classList.toggle("ask", !p.output);
       const n = p.notice;

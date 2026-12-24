@@ -1,12 +1,13 @@
 # Clanker's Liner Notes
 
 A self-hosted music server and jukebox. It indexes the music on one Linux machine and
-plays it through that machine's audio output, untouched. You control it from a phone, a
-browser, or a Linux desktop app on any computer on your network.
+plays it through that machine's audio output, untouched, or on the computer or phone in your
+hand. You control it from a phone, a browser, or a Linux desktop app on any computer on your network.
 
 ![The Linux desktop app: albums on the left, and what is connected to the current song on the right](docs/screenshots/desktop-app.webp)
 
 - **Untouched audio:** gapless, and bit-perfect to the sound card for lossless files it can play. Reads FLAC, WAV, AIFF, MP3, Monkey's Audio, DSD and SACD images (DSD is converted unless your DAC takes it directly).
+- **Plays where you are:** on the server, on another computer through the desktop app, or on your phone, also away from home over your own VPN. Lossless, or Opus for slow connections.
 - **Your files, properly identified:** by tags, disc, or the number and lengths of the tracks. Your music files are only ever read.
 - **Liner notes for everything:** producers, engineers, session musicians, studios and the story behind the record.
 - **Runs by itself:** everything is looked up by your own server from public sources. No account, no cloud, no AI service.
@@ -75,7 +76,8 @@ To try it without installing anything: `uv run liner`.
 **Linux desktop app:** download the `.deb` from Settings → Other devices, on any computer on the
 network, and install it with `sudo apt install ./liner-desktop.deb`. It finds the server by itself,
 or takes an address. Media keys and the desktop's sound applet control the server. On other
-distributions, copy `desktop/liner-desktop` and install PyGObject, GTK 3 and WebKitGTK 4.1.
+distributions, run `desktop/liner-desktop` from a checkout and install PyGObject, GTK 3 and
+WebKitGTK 4.1, plus NumPy, python-soundfile, Jeepney and libopus to play on that computer.
 
 **Always-on machine:** a user service stops when you log out. For a headless box, run
 `sudo loginctl enable-linger $USER` and `sudo usermod -aG audio $USER`, then reboot.
@@ -119,6 +121,34 @@ it). The buttons are in the player bar, and on phones in the full-screen player.
 receiver's knob or remote show up within a few seconds.
 
 To try it without a receiver, run `uv run python tests/fake_yamaha.py 8840` and connect to `127.0.0.1:8840`.
+
+### Playing on another computer or phone
+
+Click the speaker at the bottom right and choose where the music plays. There is one queue and one
+place that plays at a time; switching carries on from the same moment.
+
+- **Desktop app:** that computer's own outputs appear under "This computer". They work like the
+  server's: gapless, and bit-perfect on direct outputs with lossless sound quality. Any phone or browser
+  can pick them too, unless you turn off "Allow playing on this computer" in the app's menu.
+- **Phone or browser:** choose "This phone" or "This browser". The browser and the phone's own mixer
+  have the last word on the sound, so this is never bit-perfect. Songs follow each other closely, but
+  only the desktop app and the server join them without any gap.
+
+| Sound quality | Data needed for CD-quality music |
+| --- | --- |
+| Lossless (FLAC), the usual choice for computers | 0.6 to 1.1 Mbit/s; high-resolution albums 2 to 6 |
+| Opus 320 kbit/s | about 0.35 Mbit/s |
+| Opus 192 kbit/s, the usual choice for phones | about 0.2 Mbit/s |
+| Opus 128 kbit/s | about 0.15 Mbit/s |
+| Uncompressed (desktop app only) | 1.4 Mbit/s; high-resolution albums up to 9 |
+
+FLAC sends exactly the same samples as uncompressed. Opus is lossy and always 48 kHz; browsers that
+cannot play it get MP3 at the same bit rate. Coming songs are fetched early, so short losses of the
+network are not heard. If the other computer stays away for 45 seconds, or a phone for 3 minutes, the
+music pauses; it never moves to the server's speakers by itself.
+
+**Away from home**, connect the phone to your own VPN (WireGuard or Tailscale, for example) and open the
+server's address as usual. If a firewall is on, allow port 4680 from the VPN's addresses as well.
 
 ## Now-playing screen
 
@@ -224,6 +254,7 @@ uv run pytest
 | --- | --- |
 | `liner/engine.py`, `alsa.py`, `reserve.py` | Playback, in its own process |
 | `liner/player.py` | Shared queue and transport |
+| `liner/speakers.py`, `speaker.py`, `stream.py`, `web/js/here.js` | Playing on other computers and phones |
 | `liner/scanner.py`, `tags.py`, `art.py` | Indexing |
 | `liner/enrich.py`, `connections.py` | Online information and connections |
 | `liner/server.py`, `library.py`, `db.py` | HTTP and WebSocket API, queries, storage |

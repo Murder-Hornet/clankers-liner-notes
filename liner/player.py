@@ -15,9 +15,17 @@ import time
 from . import alsa
 from .db import Database
 from .reserve import give_back
+from .speakers import Speakers
+from .stream import FORMATS
 
 log = logging.getLogger("liner.player")
 LOOKAHEAD = 3
+CONFIG = ("id", "kind", "card_index", "allow_conversion", "dop")
+
+
+def usual_format(device: str) -> str:
+    """Lossless for a computer, small for a phone, unless someone chose otherwise."""
+    return "opus-192" if device.endswith("|browser") else FORMATS[0]
 
 
 class Player:
@@ -42,6 +50,8 @@ class Player:
         self._closing = False
         self._volume: int | None = None
         self._sent_queue: list[str] | None = None
+        self._missed = False         # a command did not reach the other computer
+        self.speakers = Speakers(self._on_event, self._speaker_back, self._speaker_gone)
         self._restore()
         self._spawn()
 
@@ -52,9 +62,22 @@ class Player:
             [sys.executable, "-m", "liner.engine"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             text=True, bufsize=1)
         threading.Thread(target=self._read_events, args=(self._engine,), daemon=True).start()
-        self._send_device()
+        if not self._speaker():
+            self._send_device()
+
+    def _speaker(self) -> str | None:
+        """The other computer that is playing, or None when it is this one. See speakers.py."""
+        return (self.db.get("output") or {}).get("speaker")
 
     def _send(self, cmd: str, **kw):
+        """To whichever engine is in use."""
+        if ref := self._speaker():
+            if not self.speakers.send(ref, {"cmd": cmd, **kw}):
+                self._missed = True
+        else:
+            self._send_here(cmd, **kw)
+
+    def _send_here(self, cmd: str, **kw):
         try:
             self._engine.stdin.write(json.dumps({"cmd": cmd, **kw}) + "\n")
             self._engine.stdin.flush()
@@ -78,6 +101,8 @@ class Player:
             except Exception:  # no session bus
                 pass
         with self.lock:
+            if self._speaker():  # playing elsewhere; only start a fresh one
+                return self._spawn()
             self._loaded = False
             if self.state == "playing":
                 self.state = "paused"
@@ -85,8 +110,10 @@ class Player:
             self._spawn()
             self._changed()
 
-    def _on_event(self, e: dict):
+    def _on_event(self, e: dict, speaker: str | None = None):
         with self.lock:
+            if speaker != self._speaker():
+                return  # the last words of an output that is no longer used
             kind = e["event"]
             if kind == "position":
                 if e["token"] == self._qid():
@@ -147,7 +174,8 @@ class Player:
         with self.lock:
             self._closing = True
             self._save()
-            self._send("quit")
+            self._send("stop") if self._speaker() else None
+            self._send_here("quit")
         try:
             self._engine.wait(5)
         except subprocess.TimeoutExpired:
@@ -183,6 +211,8 @@ class Player:
                           (self.queue[self.index]["track_id"], time.time()))
 
     def _item(self, q: dict) -> dict:
+        if self._speaker():
+            return {"token": q["qid"], "path": f"stream:{q['track_id']}"}
         path = self.db.value("SELECT path FROM tracks WHERE id=?", q["track_id"])
         return {"token": q["qid"], "path": path or ""}
 
@@ -206,6 +236,13 @@ class Player:
         if not self.db.get("output"):
             self.state = "paused"
             self._say("no_output", "Choose where the music should play.")
+            return
+        ref = self._speaker()
+        if ref and not self.speakers.connected(ref):
+            self.state, self._loaded = "paused", False
+            self._at(position)
+            self._say("device", f"{self.db.get('output')['speaker_name']} is not connected. "
+                                "Open Clanker's Liner Notes there, or choose another output.")
             return
         self.state, self.ended, self._loaded, self.stream = "playing", False, True, None
         self.notice = None
@@ -451,24 +488,73 @@ class Player:
         if not out:
             return None
         prefs = self.db.get("device_prefs", {}).get(out["id"], {})
-        return {**out, "allow_conversion": bool(prefs.get("allow_conversion")),
+        return {**out, "transport": prefs.get("transport") or usual_format(out["id"]),
+                "allow_conversion": bool(prefs.get("allow_conversion")),
                 "dop": bool(prefs.get("dop")),
                 "volume_control": bool(prefs.get("volume_control"))}
 
     def _send_device(self):
         out = self.output()
         if out:
-            self._send("device", device={
-                **{k: out.get(k) for k in ("id", "kind", "card_index", "allow_conversion", "dop")},
-                "caps": self.db.get("device_caps", {}).get(out["id"])},
-                preroll_ms=self.db.get("preroll_ms", 200))
+            self._send("device", device=self.device_config(), preroll_ms=self.db.get("preroll_ms", 200))
             self._refresh_volume(out)
+
+    def device_config(self) -> dict:
+        """What an engine has to know about the chosen output."""
+        out = self.output() or {}
+        config = {k: out.get(k) for k in CONFIG}
+        config["caps"] = self.db.get("device_caps", {}).get(out.get("id"))
+        if out.get("speaker"):
+            config.update(id=out["id"].split("|", 1)[1], transport=out["transport"])
+        return config
+
+    # -- another computer --------------------------------------------------
+
+    def _speaker_back(self, ref: str, same: bool):
+        """A desktop app connected. `same`: its engine kept running since we last heard from it."""
+        with self.lock:
+            if ref != self._speaker():
+                self.speakers.send(ref, {"cmd": "stop"})  # it may not know that it was replaced
+                return
+            goes_on = same and self._loaded and not self._missed
+            self._missed = False
+            if goes_on:
+                self._feed()
+                self._send("resume" if self.state == "playing" else "pause")
+                return
+            position, playing = self._now(), self.state == "playing"
+            self._loaded, self.stream = False, None
+            self._send("stop")
+            self._send_device()
+            self._at(position)
+            if self.notice and self.notice["kind"] == "device":
+                self.notice = None
+            if playing:
+                self._start(position)
+            self._changed()
+
+    def _speaker_gone(self, ref: str, name: str):
+        with self.lock:
+            if ref != self._speaker() or self.speakers.connected(ref):
+                return
+            self._at(self._now())
+            was, self._loaded, self.stream = self.state, False, None
+            if was == "playing":
+                self.state = "paused"
+                self._say("device", f"{name} is no longer connected, so the music is paused.")
+            self._changed()
 
     def devices(self) -> list[dict]:
         out = self.db.get("output") or {}
         busy = out.get("id") if self._loaded else None
         known = self.db.get("device_caps", {})
-        devices = alsa.list_devices(skip_probe=busy)
+        ref = out.get("speaker")
+        devices = alsa.list_devices(skip_probe=None if ref else busy)
+        in_use = (ref, busy.split("|", 1)[1]) if ref and busy else None
+        for s, theirs in self.speakers.list(in_use):
+            devices += [{**d, "id": f"{s.id}|{d['id']}", "speaker": s.id, "speaker_name": s.name} for d in theirs]
+        if ref and not any(d["id"] == out["id"] for d in devices):
+            devices.append({**out, "connected": False, "busy": False, "caps": None})
         prefs = self.db.get("device_prefs", {})
         for d in devices:
             if d["caps"]:
@@ -482,9 +568,10 @@ class Player:
             d["allow_conversion"] = bool(p.get("allow_conversion"))
             d["volume_control"] = bool(p.get("volume_control"))
             d["dop"] = bool(p.get("dop"))
+            d["transport"] = p.get("transport") or usual_format(d["id"])
             d["can_dop"] = bool(d["kind"] == "hardware" and d["caps"] and d["caps"]["bits"] >= 24
                                 and 176400 in d["caps"]["rates"])
-            d["has_volume"] = d["kind"] == "hardware" and not any(
+            d["has_volume"] = d["kind"] == "hardware" and not d.get("speaker") and not any(
                 w in d["name"] for w in ("HDMI", "Digital", "IEC958", "S/PDIF"))
         self.db.set("device_caps", known)
         return devices
@@ -494,14 +581,25 @@ class Player:
         if not d:
             raise ValueError("That output is no longer available.")
         with self.lock:
+            position, moved = self._now(), d.get("speaker") != self._speaker()
+            if moved:
+                self._send("stop")
             self.db.set("output", {k: d[k] for k in (
-                "id", "kind", "name", "card", "card_index", "has_volume")})
+                "id", "kind", "name", "card", "card_index", "has_volume", "speaker", "speaker_name") if k in d})
             if self.notice and self.notice["kind"] != "decode":
                 self.notice = None
+            self._missed = False
             self._send_device()
+            if moved:  # carry on there from the same moment
+                self._loaded, self.stream = False, None
+                self._at(position)
+                if self.state == "playing":
+                    self._start(position)
             self._changed()
 
     def set_output_prefs(self, device_id: str, **prefs):
+        if prefs.get("transport", FORMATS[0]) not in FORMATS:
+            raise ValueError("Unknown stream format.")
         with self.lock:
             every = self.db.get("device_prefs", {})
             every.setdefault(device_id, {}).update(prefs)
@@ -513,7 +611,7 @@ class Player:
 
     def _refresh_volume(self, out: dict):
         self._volume = None
-        if out.get("volume_control") and out.get("has_volume") and out["card_index"] is not None:
+        if out.get("volume_control") and out.get("has_volume") and not out.get("speaker") and out["card_index"] is not None:
             try:
                 m = alsa.Mixer(out["card_index"])
                 self._volume = m.get()

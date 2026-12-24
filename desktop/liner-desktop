@@ -3,12 +3,14 @@
 
 A native window for a Clanker's Liner Notes server running anywhere on the network. It finds
 servers by itself, remembers the one you chose, and connects your keyboard's
-media keys and the desktop's sound applet (MPRIS) to it. Music always plays on
-the server's audio output, never on this computer.
+media keys and the desktop's sound applet (MPRIS) to it. Music plays on the
+server's audio output, or on this computer's if you choose that under "Play on".
 """
 
+import ipaddress
 import json
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -28,6 +30,12 @@ APP_ID = "io.github.liner.Desktop"
 PORT = 4680
 CONFIG = Path(GLib.get_user_config_dir()) / "liner-desktop" / "config.json"
 DATA = Path(GLib.get_user_data_dir()) / "liner-desktop"
+
+# The audio engine that comes with the package, or the one next to this file in a checkout.
+ENGINE = next((str(p) for p in (Path("/usr/lib/liner-desktop"), Path(__file__).resolve().parent.parent)
+               if (p / "liner" / "speaker.py").exists()), None)
+COMMANDS = {"device", "play", "upcoming", "pause", "resume", "seek", "stop", "devices"}
+ALONE_SECONDS = 40  # how long music goes on without word from the server; it gives up on us at 45
 
 MPRIS_XML = """<node>
 <interface name="org.mpris.MediaPlayer2">
@@ -179,6 +187,162 @@ class Remote:
             print("command failed:", e.message, file=sys.stderr)
 
 
+class Speaker:
+    """Offers this computer's sound outputs to the server. The engine runs as its own process
+    (see liner/speaker.py); this passes messages between it and the server."""
+
+    def __init__(self, ref):
+        self.id = ref
+        self.session = Soup.Session()
+        self.base = self.ws = self.engine = self.pipe = None
+        self.serial = self.alone = 0
+        self.devices = self.track = None
+
+    def start(self, base):
+        self.stop()
+        host = urlsplit(base).hostname
+        try:
+            here = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            here = host in ("localhost", socket.gethostname(), socket.gethostname() + ".local")
+        if here or not ENGINE:  # the server already plays on this computer itself
+            return
+        self.base = base
+        self._spawn()
+
+    def stop(self):
+        self.serial += 1
+        self.base = None
+        if self.ws:
+            if self.ws.get_state() == Soup.WebsocketState.OPEN:
+                self.ws.send_text('{"event":"bye"}')
+                self.ws.close(1000, None)
+            self.ws = None
+        if self.engine:
+            self._command({"cmd": "quit"})
+            self.engine = self.pipe = None
+        self._company()
+
+    def _spawn(self):
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE)
+        launcher.setenv("PYTHONPATH", ENGINE, True)
+        launcher.setenv("PYTHONDONTWRITEBYTECODE", "1", True)
+        try:
+            self.engine = launcher.spawnv(["/usr/bin/python3", "-m", "liner.speaker", self.base])
+        except GLib.Error as e:
+            print("no playback on this computer:", e.message, file=sys.stderr)
+            return
+        self.life = secrets.token_hex(8)  # tells the server whether this is still the same engine
+        self.seen, self.devices, self.track, self.began = 0, None, None, time.monotonic()
+        self.pipe = self.engine.get_stdin_pipe()
+        lines = Gio.DataInputStream.new(self.engine.get_stdout_pipe())
+        lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self._line, self.serial)
+        self._command({"cmd": "devices"})
+
+    def _command(self, message):
+        try:
+            self.pipe.write_all((json.dumps(message) + "\n").encode(), None)
+            self.pipe.flush(None)
+        except (GLib.Error, AttributeError):
+            pass
+
+    def _line(self, lines, result, serial):
+        try:
+            text, _ = lines.read_line_finish_utf8(result)
+        except GLib.Error:
+            text = None
+        if serial != self.serial:
+            return
+        if text is None:  # the engine ended: it is missing something, or it crashed
+            self.serial += 1
+            if self.ws:
+                self.ws.close(1000, None)
+                self.ws = None
+            if time.monotonic() - self.began > 20:
+                GLib.timeout_add_seconds(2, lambda n: (n == self.serial and self._spawn(), False)[1], self.serial)
+            return
+        lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self._line, serial)
+        try:
+            e = json.loads(text)
+        except ValueError:
+            return
+        if e["event"] == "devices":
+            first, self.devices = self.devices is None, e["devices"]
+            if first:
+                self._open(serial)
+        elif e["event"] == "track":
+            self.track = text
+        elif e["event"] in ("ended", "error"):
+            self.track = None
+        self._send(text)
+
+    def _send(self, text):
+        if self.ws and self.ws.get_state() == Soup.WebsocketState.OPEN:
+            self.ws.send_text(text)
+
+    # -- connection --------------------------------------------------------
+
+    def _open(self, serial):
+        if serial != self.serial or not self.base or self.ws:
+            return False
+        msg = Soup.Message.new("GET", self.base.replace("http", "ws", 1) + "/ws/speaker")
+        self.session.websocket_connect_async(msg, None, None, GLib.PRIORITY_DEFAULT, None, self._opened, serial)
+        return False
+
+    def _opened(self, session, result, serial):
+        try:
+            ws = session.websocket_connect_finish(result)
+        except GLib.Error:  # also when the server is too old to know about this
+            GLib.timeout_add_seconds(3, self._open, serial)
+            return
+        if serial != self.serial:
+            ws.close(1000, None)
+            return
+        self.ws = ws
+        ws.set_max_incoming_payload_size(4 << 20)
+        ws.set_keepalive_interval(10)
+        ws.connect("message", self._message)
+        ws.connect("closed", self._closed, serial)
+        self._company()
+        self._send(json.dumps({"id": self.id, "name": socket.gethostname(), "session": self.life, "seen": self.seen,
+                               "devices": self.devices}))
+        if self.track:  # it may have changed while we were cut off
+            self._send(self.track)
+
+    def _closed(self, ws, serial):
+        if ws is self.ws:
+            self.ws = None
+        if serial != self.serial:
+            return
+        GLib.timeout_add_seconds(1, self._open, serial)
+        self.alone = self.alone or GLib.timeout_add_seconds(ALONE_SECONDS, self._silence)
+
+    def _company(self):
+        if self.alone:
+            GLib.source_remove(self.alone)
+            self.alone = 0
+
+    def _silence(self):
+        self.alone = 0
+        self.life = secrets.token_hex(8)
+        self.track = None
+        self._command({"cmd": "stop"})
+        return False
+
+    def _message(self, ws, _kind, data):
+        if ws is not self.ws:
+            return
+        try:
+            m = json.loads(data.get_data())
+        except ValueError:
+            return
+        if isinstance(m, dict) and m.get("cmd") in COMMANDS:
+            self.seen = m.pop("n", self.seen)
+            if m["cmd"] in ("play", "stop"):
+                self.track = None
+            self._command(m)
+
+
 class Mpris:
     PATH = "/org/mpris/MediaPlayer2"
     PLAYER = "org.mpris.MediaPlayer2.Player"
@@ -269,6 +433,10 @@ class App(Gtk.Application):
             self.config = json.loads(CONFIG.read_text())
         except (OSError, ValueError):
             self.config = {}
+        if not str(self.config.get("id", "")).isalnum() or len(self.config["id"]) != 16:
+            self.config["id"] = secrets.token_hex(8)
+            self._save()
+        self.speaker = Speaker(self.config["id"])
         self.remote = Remote(lambda: self.mpris.changed(), lambda pos: self.mpris.seeked(pos))
 
     def do_command_line(self, cmd):
@@ -318,6 +486,11 @@ class App(Gtk.Application):
             a.connect("activate", fn)
             self.add_action(a)
             menu.append(label, f"app.{action}")
+            if action == "reload" and ENGINE:
+                share = Gio.SimpleAction.new_stateful("share", None, GLib.Variant("b", self.config.get("share", True)))
+                share.connect("activate", self._share)
+                self.add_action(share)
+                menu.append("Allow playing on this computer", "app.share")
         self.set_accels_for_action("app.quit", ["<Ctrl>q"])
         self.set_accels_for_action("app.reload", ["F5", "<Ctrl>r"])
         button = Gtk.MenuButton(menu_model=menu, image=Gtk.Image.new_from_icon_name(
@@ -329,6 +502,8 @@ class App(Gtk.Application):
         manager = WebKit2.WebsiteDataManager(base_data_directory=str(DATA),
                                              base_cache_directory=str(DATA / "cache"))
         self.web = WebKit2.WebView(web_context=WebKit2.WebContext(website_data_manager=manager))
+        # Lets the page tell this computer's outputs from other people's.
+        self.web.get_settings().set_user_agent_with_application_details("LinerDesktop", self.config["id"])
         self.web.set_background_color(Gdk.RGBA(0.063, 0.09, 0.106, 1))
         if self.config.get("zoom"):
             self.web.set_zoom_level(self.config["zoom"])
@@ -403,7 +578,7 @@ class App(Gtk.Application):
         self.search.set_sensitive(True)
         if not self.note:
             self.message.set_text(
-                "Music plays on the server you pick, not on this computer." if servers else
+                "Music plays on the server you pick, or on this computer if you choose that later." if servers else
                 "No server answered. Check that it is running and on this network, "
                 "or enter its address.")
         self.note = None
@@ -415,8 +590,26 @@ class App(Gtk.Application):
         self.stack.set_visible_child_name("web")
         self.web.load_uri(base + "/")
         self.remote.connect(base)
+        if self.config.get("share", True):
+            self.speaker.start(base)
         self.config["server"] = base
         self._save()
+
+    def _share(self, action, _):
+        on = not action.get_state().unpack()
+        action.set_state(GLib.Variant("b", on))
+        self.config["share"] = on
+        self._save()
+        if on and self.base:
+            self.speaker.start(self.base)
+        else:
+            self.speaker.stop()
+
+    def do_shutdown(self):
+        self.speaker.stop()
+        while GLib.MainContext.default().iteration(False):  # let the goodbye out
+            pass
+        Gtk.Application.do_shutdown(self)
 
     def _failed(self, _web, _event, uri, error):
         if error.matches(WebKit2.NetworkError.quark(), WebKit2.NetworkError.CANCELLED):

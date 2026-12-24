@@ -236,7 +236,8 @@ class Output:
             "rate": self.pcm.rate, "channels": self.channels, "container": self.container,
             "bits": min(alsa.FORMATS[self.container][1], self.pcm.sbits or 32),
             "exact": exact and (not info["bits"]
-                                or not self.pcm.sbits or self.pcm.sbits >= info["bits"]),
+                                or not self.pcm.sbits or self.pcm.sbits >= info["bits"])
+                     and info.get("sent") != "opus",
             "converted": converted, "shared": not self.hardware,
         }
 
@@ -269,6 +270,8 @@ class Output:
 
 
 class Engine:
+    BUFFER = BUFFER_SECONDS
+
     def __init__(self, emit):
         self.emit = emit
         self.cv = threading.Condition()
@@ -382,6 +385,9 @@ class Engine:
 
     # -- decoder thread ----------------------------------------------------
 
+    def open(self, seg: Segment):
+        return open_source(seg.path, self.device)
+
     def decode_loop(self):
         while True:
             with self.cv:
@@ -395,7 +401,8 @@ class Engine:
             try:
                 self._decode(seg)
             except (OSError, RuntimeError, ValueError) as e:
-                missing = not os.path.exists(parts.file(seg.path))
+                missing = isinstance(e, FileNotFoundError) or (
+                    not seg.path.startswith("stream:") and not os.path.exists(parts.file(seg.path)))
                 error = "The file is missing." if missing else f"The file could not be decoded: {e}"
             finally:
                 if seg.src:
@@ -407,13 +414,15 @@ class Engine:
                 self.cv.notify_all()
 
     def _decode(self, seg: Segment):
-        src = seg.src = open_source(seg.path, self.device)
+        src = seg.src = self.open(seg)
         seg.info = {
             "rate": src.rate, "channels": src.channels, "bits": src.bits,
             "format": src.format, "lossy": src.lossy, "duration": src.frames / src.rate,
         }
         if getattr(src, "dsd", None):
             seg.info.update(dsd=src.dsd, dop=src.dop)
+        if getattr(src, "sent", None):  # over the network, see stream.py
+            seg.info.update(sent=src.sent, original=src.original, kbps=src.kbps)
         frame = min(int(seg.start * src.rate), max(0, src.frames - 1))
         if frame > 0:
             src.seek(frame)
@@ -422,7 +431,7 @@ class Engine:
             if not len(x):
                 return
             with self.cv:
-                while self.buffered > BUFFER_SECONDS and not seg.cancelled and not self.quit:
+                while self.buffered > self.BUFFER and not seg.cancelled and not self.quit:
                     self.cv.wait()
                 if seg.cancelled or self.quit:
                     return
@@ -647,7 +656,7 @@ class Engine:
         close()
 
 
-def main():
+def main(make=Engine):
     # Commands and events use private descriptors so stray prints from
     # libraries cannot corrupt the protocol.
     out_fd = os.dup(1)
@@ -670,7 +679,7 @@ def main():
         except OSError:
             pass  # unprivileged; the deep buffers cover us
 
-    engine = Engine(emit)
+    engine = make(emit)
     threads = [threading.Thread(target=engine.decode_loop, daemon=True),
                threading.Thread(target=engine.output_loop, daemon=True)]
     for t in threads:

@@ -1,5 +1,6 @@
 // Every page in the main column.
 import { act, api, current, on, store, setReceiver } from "./api.js";
+import { inApp, label, playHere, ref } from "./here.js";
 import {
   art, askText, btn, confirm, count, dialog, fill, grip, h, icon, iconBtn, khz, long, menu, quality, sortable, time, toast, year,
 } from "./ui.js";
@@ -914,12 +915,18 @@ export async function pickOutput() {
   const draw = async () => {
     let list;
     try { list = await api("devices"); } catch (e) { return fill(body, h("p", {}, e.message)); }
+    const quality = d => h("div", { class: "sub" }, h("label", { class: "toggle" },
+      h("span", {}, h("b", {}, "Sound quality"), h("small", {}, "How the music travels from the server. Opus is lossy but needs far less data.")),
+      h("select", { onchange: e => act("output/prefs", { id: d.id, transport: e.target.value }) },
+        [["flac", "Lossless (FLAC)"], ["opus-320", "Opus 320 kbit/s"], ["opus-192", "Opus 192 kbit/s"], ["opus-128", "Opus 128 kbit/s"], !d.id.endsWith("|browser") && ["pcm", "Uncompressed"]]
+          .filter(Boolean).map(([v, l]) => h("option", { value: v, selected: v === d.transport }, l)))));
     const row = d => {
       const caps = d.caps && d.caps.rates.length ? `up to ${khz(Math.max(...d.caps.rates))}` : "";
       const note = [d.kind === "hardware" ? d.card : null, caps, !d.connected && "nothing connected", d.busy && "in use by another program"].filter(Boolean).join(" · ");
       return h("div", { class: `device ${d.selected ? "on" : ""} ${d.connected ? "" : "off"}` },
         h("button", { type: "button", class: "pick", "aria-pressed": String(d.selected), onclick: async () => { if (await act("output", { id: d.id })) draw(); } },
           icon("speaker"), h("span", {}, h("b", {}, d.name), h("small", {}, note)), d.selected && icon("check")),
+        d.selected && d.speaker && quality(d),
         d.selected && d.kind === "hardware" && h("div", { class: "sub" },
           toggle("Convert songs this output cannot play", "Off: Clanker's Liner Notes tells you instead of altering the audio.", d.allow_conversion,
             v => act("output/prefs", { id: d.id, allow_conversion: v })),
@@ -928,11 +935,25 @@ export async function pickOutput() {
           d.has_volume && toggle("Hardware volume control", "Adjusts the sound card itself. The audio data is never scaled.", d.volume_control,
             v => act("output/prefs", { id: d.id, volume_control: v }))));
     };
-    const direct = list.filter(d => d.kind === "hardware").sort((a, b) => b.connected - a.connected), shared = list.filter(d => d.kind === "shared");
-    fill(body, 
-      h("h3", {}, "Direct"), h("p", { class: "dim" }, "Straight to the hardware at each song’s own sample rate, unaltered. Other programs cannot use the output while music plays."),
-      direct.length ? direct.map(row) : h("p", {}, "No sound hardware found."),
-      ...(shared.length ? [h("h3", {}, "Shared"), h("p", { class: "dim" }, "Through the desktop’s mixer, alongside other sounds. The mixer may resample."), ...shared.map(row)] : []));
+    // One group for each computer: the one in front of you, the server, then any others.
+    const groups = new Map();
+    for (const d of list) { const k = d.speaker || ""; groups.has(k) || groups.set(k, []); groups.get(k).push(d); }
+    const group = (title, ds) => {
+      const direct = ds.filter(d => d.kind === "hardware").sort((a, b) => b.connected - a.connected), shared = ds.filter(d => d.kind === "shared");
+      return h("section", { class: "place" }, h("h3", {}, title),
+        direct.length > 0 && [h("p", { class: "dim" }, h("b", {}, "Direct. "), "Straight to the hardware at each song’s own sample rate. Other programs cannot use the output while music plays."), direct.map(row)],
+        shared.length > 0 && [h("p", { class: "dim" }, h("b", {}, "Shared. "), "Through the desktop’s mixer, alongside other sounds. The mixer may resample."), shared.map(row)],
+        !ds.length && h("p", {}, "No sound hardware found."));
+    };
+    const mine = groups.get(ref), other = [...groups].filter(([k]) => k && k !== ref);
+    const web = d => h("div", { class: `device ${d?.selected ? "on" : ""}` },
+      h("button", { type: "button", class: "pick", "aria-pressed": String(!!d?.selected), onclick: async () => { if (await playHere()) draw(); } },
+        icon("speaker"), h("span", {}, h("b", {}, label), h("small", {}, "Also away from home, over your own VPN")), d?.selected && icon("check")),
+      d?.selected && quality(d));
+    fill(body,
+      inApp ? mine && group("This computer", mine) : h("section", { class: "place" }, web(mine?.[0])),
+      group(`${store.hello?.name || "The server"} (server)`, groups.get("") || []),
+      other.map(([, ds]) => group(ds[0].speaker_name || "Another computer", ds)));
   };
   draw();
 }

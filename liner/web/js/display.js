@@ -1,7 +1,7 @@
 // The now-playing screen for a monitor or TV. It only watches; nothing here can control playback.
 import { back, frame } from "./backdrop.js";
 import { api, current, on, position, store } from "./api.js";
-import { fill, h, icon, khz, long, time } from "./ui.js";
+import { fill, h, icon, khz, long, time, sentAs } from "./ui.js";
 
 const ROWS = 12, PAUSED_FOR = 10 * 60e3;
 const $ = id => document.getElementById(id);
@@ -71,6 +71,7 @@ function status(p) {
   if (p.state !== "playing") return "Paused";
   if (!p.stream) return "";
   const { source: i, output: o } = p.stream;
+  if (sentAs(i)) return `${i.format} · Sent as ${sentAs(i)}`;
   if (i.dsd) return i.dop ? `${i.format} · Bit-perfect` : `${i.format} · Converted to ${khz(i.rate)}`;
   const path = o.converted ? "Converted" : o.shared ? "Shared mixer" : o.exact && !i.lossy ? "Bit-perfect" : "Direct";
   return `${i.format} ${i.bits && !i.lossy ? `${i.bits}-bit ` : ""}${khz(i.rate)} · ${path}`;
