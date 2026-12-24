@@ -315,3 +315,15 @@ def test_artists_come_with_a_cover_for_each_album(app):
         assert len(a["records"]) == a["albums"]
     alpha = next(a for a in app.library.artists() if a["name"] == "Alpha")
     assert [r["title"] for r in alpha["records"]] == ["First"]
+
+
+def test_the_card_says_what_someone_did_on_the_other_album(app):
+    """A producer who sang along on this song did not necessarily play on the other record."""
+    db = app.db
+    one = db.value("SELECT id FROM tracks WHERE title='One'")
+    other = db.value("SELECT id FROM tracks WHERE artist='Beta'")
+    db.conn.executemany("INSERT INTO credits VALUES (?,'t','Tony',?,?)", [
+        (one, "background vocals", "performer"), (one, "producer", "producer"), (other, "producer", "producer")])
+    assert connections(db, one)["headline"]["text"] == "Tony also produced Second"
+    db.conn.execute("INSERT INTO credits VALUES (?,'t','Tony','bass','performer')", (other,))
+    assert connections(db, one)["headline"]["text"] == "Tony also plays on Second"

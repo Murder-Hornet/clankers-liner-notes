@@ -4,6 +4,58 @@ A self-hosted music server and jukebox. It indexes the music on one Linux machin
 plays it through that machine's audio output, untouched. You control it from a phone, a
 browser, or a Linux desktop app on any computer on your network.
 
+![The Linux desktop app: albums on the left, and what is connected to the current song on the right](docs/screenshots/desktop-app.webp)
+
+- **Untouched audio:** gapless and bit-perfect to the sound card, with FLAC, WAV, AIFF, MP3, DSD, SACD images and Monkey's Audio.
+- **Your files, properly identified:** by tags, disc, or the number and lengths of the tracks. Your music files are only ever read.
+- **Liner notes for everything:** producers, engineers, session musicians, studios and the story behind the record.
+- **Runs by itself:** everything is looked up by your own server from public sources. No account, no cloud, no AI service.
+
+## A look around
+
+### Browse in any browser
+
+Tiles or sortable lists, with filters for format, quality, length, genre and years.
+
+![The Albums page in a browser, filtered to 1983 to 1995 and sorted by year](docs/screenshots/albums.webp)
+
+In the Artists list, every album is a small cover, so each row is a preview and a bar chart at once.
+
+![The Artists list, sorted by number of albums, with a strip of covers for each artist](docs/screenshots/artists.webp)
+
+<details>
+<summary>More: every song better than CD quality, sorted by year</summary>
+
+![The Songs list with the quality filter set to Better than CD](docs/screenshots/songs.webp)
+
+</details>
+
+### Connections
+
+While a song plays, a small card mentions one thing worth knowing, then goes away by itself. Open the panel to see
+who made the song and where, who else recorded it, and which of your other albums share its people. Here,
+Bowie's *"Heroes"* leads to versions by Moby and Widespread Panic, and to Thin Lizzy through producer Tony Visconti.
+
+![The Connections panel for "Heroes" by David Bowie, beside the album](docs/screenshots/connections.webp)
+
+Albums and artists have connections too, and each album lists everyone who made it. Click a name or a studio for its
+history and your other albums it had a hand in.
+
+![Who made Let's Dance: studios, producers, engineers and musicians](docs/screenshots/credits.webp)
+
+### On a phone
+
+![Four phone screens: albums, one album, the player, and connections](docs/screenshots/phone.webp)
+
+### On the TV
+
+A now-playing screen to read from the sofa, with the next songs in the queue. A record turns quietly in the background,
+or shows a spectrum, or nothing at all.
+
+![The now-playing screen: cover, song, progress and the next songs over a dark turntable](docs/screenshots/tv.webp)
+
+<sub>Album covers belong to their respective owners and are shown only to illustrate the app. No music or artwork is included.</sub>
+
 ## Start
 
 ```

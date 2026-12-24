@@ -118,13 +118,15 @@ def _players(db: Database, t: dict, exclude: set) -> list[dict]:
     for r in rows:
         p = people.setdefault(r["person_mbid"], {
             "person": r["person"], "here": r["here"], "kind": r["kind"], "albums": {}})
-        p["albums"].setdefault(r["album_id"], []).append(r["there"])
+        p["albums"].setdefault(r["album_id"], []).append((r["there"], r["there_kind"]))
     out = []
     for p in people.values():
         albums = db.all(_ALBUM + f" AND al.id IN ({_marks(p['albums'])}) ORDER BY date",
                         *p["albums"])
         for a in albums:
-            a["role"] = ", ".join(dict.fromkeys(p["albums"][a["id"]]))
+            there = p["albums"][a["id"]]
+            a["role"] = ", ".join(dict.fromkeys(role for role, _ in there))
+            a["plays"] = any(kind == "performer" for _, kind in there)
         out.append({"person": p["person"], "here": p["here"], "kind": p["kind"], "albums": albums})
     out.sort(key=lambda p: (p["kind"] != "performer", -len(p["albums"])))
     return out[:12]
@@ -159,7 +161,7 @@ def _headline(t: dict, c: dict) -> dict | None:
     if c["players"]:
         p = c["players"][0]
         a = p["albums"][0]
-        verb = "also produced" if p["kind"] == "producer" else "also plays on"
+        verb = "also plays on" if a["plays"] else "also produced"
         return {"text": f"{p['person']} {verb} {a['title']}", "cover": a["cover"],
                 "sub": a["artist"], "album_id": a["id"]}
     if c["crew"]:
