@@ -12,6 +12,7 @@ import json
 import os
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -34,6 +35,17 @@ DATA = Path(GLib.get_user_data_dir()) / "liner-desktop"
 # The audio engine that comes with the package, or the one next to this file in a checkout.
 ENGINE = next((str(p) for p in (Path("/usr/lib/liner-desktop"), Path(__file__).resolve().parent.parent)
                if (p / "liner" / "speaker.py").exists()), None)
+
+
+def built():
+    try:
+        return os.stat(__file__).st_mtime_ns
+    except OSError:
+        return BUILT
+
+
+BUILT = 0
+BUILT = built()
 COMMANDS = {"device", "play", "upcoming", "pause", "resume", "seek", "stop", "devices"}
 ALONE_SECONDS = 40  # how long music goes on without word from the server; it gives up on us at 45
 
@@ -191,8 +203,10 @@ class Speaker:
     """Offers this computer's sound outputs to the server. The engine runs as its own process
     (see liner/speaker.py); this passes messages between it and the server."""
 
-    def __init__(self, ref):
+    def __init__(self, ref, on_problem=lambda: None):
         self.id = ref
+        self.on_problem = on_problem
+        self.problem = self.last = ""  # why this computer cannot play, in words for the user
         self.session = Soup.Session()
         self.base = self.ws = self.engine = self.pipe = None
         self.serial = self.alone = 0
@@ -205,12 +219,22 @@ class Speaker:
             here = ipaddress.ip_address(host).is_loopback
         except ValueError:
             here = host in ("localhost", socket.gethostname(), socket.gethostname() + ".local")
-        if here or not ENGINE:  # the server already plays on this computer itself
+        if here:  # the server already plays on this computer itself
             return
+        if not ENGINE:
+            return self._explain("This copy of the desktop app has no audio part. Install the .deb from Settings.")
         self.base = base
         self._spawn()
 
+    def _explain(self, text=""):
+        if text != self.problem:
+            self.problem = text
+            if text:
+                print(text, file=sys.stderr)
+            self.on_problem()
+
     def stop(self):
+        self._explain()
         self.serial += 1
         self.base = None
         if self.ws:
@@ -224,13 +248,14 @@ class Speaker:
         self._company()
 
     def _spawn(self):
-        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE)
+        launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE
+                                               | Gio.SubprocessFlags.STDERR_MERGE)
         launcher.setenv("PYTHONPATH", ENGINE, True)
         launcher.setenv("PYTHONDONTWRITEBYTECODE", "1", True)
         try:
             self.engine = launcher.spawnv(["/usr/bin/python3", "-m", "liner.speaker", self.base])
         except GLib.Error as e:
-            print("no playback on this computer:", e.message, file=sys.stderr)
+            self._explain(f"The audio part could not be started: {e.message}")
             return
         self.life = secrets.token_hex(8)  # tells the server whether this is still the same engine
         self.seen, self.devices, self.track, self.began = 0, None, None, time.monotonic()
@@ -258,13 +283,17 @@ class Speaker:
             if self.ws:
                 self.ws.close(1000, None)
                 self.ws = None
+            self._explain(f"The audio part stopped: {self.last or 'no reason given'}. If something is missing, install "
+                          "the .deb again with “sudo apt install ./liner-desktop.deb”, which also adds what it needs.")
             if time.monotonic() - self.began > 20:
                 GLib.timeout_add_seconds(2, lambda n: (n == self.serial and self._spawn(), False)[1], self.serial)
             return
         lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self._line, serial)
         try:
             e = json.loads(text)
-        except ValueError:
+            e["event"]
+        except (ValueError, TypeError, KeyError):  # a message from Python, not from the engine
+            self.last = text.strip() or self.last
             return
         if e["event"] == "devices":
             first, self.devices = self.devices is None, e["devices"]
@@ -292,7 +321,9 @@ class Speaker:
     def _opened(self, session, result, serial):
         try:
             ws = session.websocket_connect_finish(result)
-        except GLib.Error:  # also when the server is too old to know about this
+        except GLib.Error as e:  # also when the server is too old to know about this
+            if serial == self.serial:
+                self._explain(f"The server did not accept this computer’s sound outputs: {e.message}")
             GLib.timeout_add_seconds(3, self._open, serial)
             return
         if serial != self.serial:
@@ -304,6 +335,7 @@ class Speaker:
         ws.connect("message", self._message)
         ws.connect("closed", self._closed, serial)
         self._company()
+        self._explain()
         self._send(json.dumps({"id": self.id, "name": socket.gethostname(), "session": self.life, "seen": self.seen,
                                "devices": self.devices}))
         if self.track:  # it may have changed while we were cut off
@@ -436,7 +468,7 @@ class App(Gtk.Application):
         if not str(self.config.get("id", "")).isalnum() or len(self.config["id"]) != 16:
             self.config["id"] = secrets.token_hex(8)
             self._save()
-        self.speaker = Speaker(self.config["id"])
+        self.speaker = Speaker(self.config["id"], self._tell)
         self.remote = Remote(lambda: self.mpris.changed(), lambda pos: self.mpris.seeked(pos))
 
     def do_command_line(self, cmd):
@@ -453,6 +485,11 @@ class App(Gtk.Application):
 
     def do_activate(self):
         if self.window:
+            if built() != BUILT:  # a new version was installed while this one was open: switch to it
+                self._save()
+                self.renew = True
+                GLib.timeout_add(300, self.quit)
+                return
             self.window.present()
             return
         self.mpris = Mpris(self)
@@ -504,6 +541,7 @@ class App(Gtk.Application):
         self.web = WebKit2.WebView(web_context=WebKit2.WebContext(website_data_manager=manager))
         # Lets the page tell this computer's outputs from other people's.
         self.web.get_settings().set_user_agent_with_application_details("LinerDesktop", self.config["id"])
+        self.web.connect("load-changed", lambda _, e: e == WebKit2.LoadEvent.FINISHED and self._tell())
         self.web.set_background_color(Gdk.RGBA(0.063, 0.09, 0.106, 1))
         if self.config.get("zoom"):
             self.web.set_zoom_level(self.config["zoom"])
@@ -595,6 +633,15 @@ class App(Gtk.Application):
         self.config["server"] = base
         self._save()
 
+    renew = False  # start again after quitting
+
+    def _tell(self):
+        """Let the page explain why this computer is not on offer."""
+        if getattr(self, "web", None):
+            why = self.speaker.problem if self.config.get("share", True) else \
+                "Turned off. Choose “Allow playing on this computer” in the app’s menu to use it."
+            self.web.evaluate_javascript(f"window.speakerProblem = {json.dumps(why)}", -1, None, None, None, None)
+
     def _share(self, action, _):
         on = not action.get_state().unpack()
         action.set_state(GLib.Variant("b", on))
@@ -604,6 +651,7 @@ class App(Gtk.Application):
             self.speaker.start(self.base)
         else:
             self.speaker.stop()
+        self._tell()
 
     def do_shutdown(self):
         self.speaker.stop()
@@ -660,4 +708,9 @@ if __name__ == "__main__":
     # Some GPU drivers show a blank WebKit window with the DMA-BUF renderer.
     os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
     GLib.set_prgname("liner-desktop")
-    sys.exit(App().run(sys.argv))
+    app = App()
+    code = app.run(sys.argv)
+    if app.renew:
+        subprocess.Popen(["/bin/sh", "-c", 'sleep 1; exec "$0" "$1"', sys.executable, os.path.abspath(__file__)],
+                         start_new_session=True)
+    sys.exit(code)

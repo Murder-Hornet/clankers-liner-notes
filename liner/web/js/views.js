@@ -1,6 +1,6 @@
 // Every page in the main column.
 import { act, api, current, on, store, setReceiver } from "./api.js";
-import { inApp, label, playHere, ref } from "./here.js";
+import { inApp, label, oldApp, playHere, ref } from "./here.js";
 import {
   art, askText, btn, confirm, count, dialog, fill, grip, h, icon, iconBtn, khz, long, menu, quality, sortable, time, toast, year,
 } from "./ui.js";
@@ -951,7 +951,8 @@ export async function pickOutput() {
         icon("speaker"), h("span", {}, h("b", {}, label), h("small", {}, "Also away from home, over your own VPN")), d?.selected && icon("check")),
       d?.selected && quality(d));
     fill(body,
-      inApp ? mine && group("This computer", mine) : h("section", { class: "place" }, web(mine?.[0])),
+      inApp ? mine ? group("This computer", mine) : window.speakerProblem && h("section", { class: "place" }, h("h3", {}, "This computer"), h("p", { class: "dim" }, window.speakerProblem))
+        : h("section", { class: "place" }, web(mine?.[0]), oldApp && h("p", { class: "dim" }, "In the desktop app? Quit it completely and open it again to see this computer’s own outputs. It needs version 1.13 or newer.")),
       group(`${store.hello?.name || "The server"} (server)`, groups.get("") || []),
       other.map(([, ds]) => group(ds[0].speaker_name || "Another computer", ds)));
   };

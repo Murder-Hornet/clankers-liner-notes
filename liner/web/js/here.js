@@ -13,6 +13,7 @@ const desktop = navigator.userAgent.match(/LinerDesktop\/([0-9a-f]{16})/)?.[1];
 
 export const ref = desktop || localStorage.getItem("speaker") || (() => { const id = hex(); localStorage.setItem("speaker", id); return id; })();
 export const inApp = !!desktop;  // the desktop app has an engine of its own
+export const oldApp = !desktop && /Linux/.test(navigator.userAgent) && /AppleWebKit/.test(navigator.userAgent) && !/Chrom|Android/.test(navigator.userAgent);
 const ua = navigator.userAgent, kind = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? (/Mobile/.test(ua) ? "Android phone" : "Android tablet")
   : `${/Firefox/.test(ua) ? "Firefox" : /Edg/.test(ua) ? "Edge" : /Chrom/.test(ua) ? "Chrome" : /Safari/.test(ua) ? "Safari" : "Browser"} on ${/Mac/.test(ua) ? "a Mac" : /Windows/.test(ua) ? "Windows" : "Linux"}`;
 export const label = /phone/i.test(kind) ? "This phone" : /pad|tablet/i.test(kind) ? "This tablet" : "This browser";

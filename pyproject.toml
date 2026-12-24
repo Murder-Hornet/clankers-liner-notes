@@ -1,6 +1,6 @@
 [project]
 name = "liner"
-version = "1.13.0"
+version = "1.13.1"
 description = "Self-hosted, bit-perfect network jukebox"
 requires-python = ">=3.11"
 dependencies = [
