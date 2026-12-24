@@ -1,0 +1,470 @@
+#!/usr/bin/python3
+"""Clanker's Liner Notes desktop client.
+
+A native window for a Clanker's Liner Notes server running anywhere on the network. It finds
+servers by itself, remembers the one you chose, and connects your keyboard's
+media keys and the desktop's sound applet (MPRIS) to it. Music always plays on
+the server's audio output, never on this computer.
+"""
+
+import json
+import os
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("WebKit2", "4.1")
+gi.require_version("Soup", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Soup, WebKit2  # noqa: E402
+
+APP_ID = "io.github.liner.Desktop"
+PORT = 4680
+CONFIG = Path(GLib.get_user_config_dir()) / "liner-desktop" / "config.json"
+DATA = Path(GLib.get_user_data_dir()) / "liner-desktop"
+
+MPRIS_XML = """<node>
+<interface name="org.mpris.MediaPlayer2">
+  <method name="Raise"/><method name="Quit"/>
+  <property name="CanQuit" type="b" access="read"/><property name="CanRaise" type="b" access="read"/>
+  <property name="HasTrackList" type="b" access="read"/><property name="Identity" type="s" access="read"/>
+  <property name="DesktopEntry" type="s" access="read"/>
+  <property name="SupportedUriSchemes" type="as" access="read"/>
+  <property name="SupportedMimeTypes" type="as" access="read"/>
+</interface>
+<interface name="org.mpris.MediaPlayer2.Player">
+  <method name="Next"/><method name="Previous"/><method name="Pause"/><method name="PlayPause"/>
+  <method name="Stop"/><method name="Play"/>
+  <method name="Seek"><arg direction="in" name="Offset" type="x"/></method>
+  <method name="SetPosition"><arg direction="in" name="TrackId" type="o"/><arg direction="in" name="Position" type="x"/></method>
+  <method name="OpenUri"><arg direction="in" name="Uri" type="s"/></method>
+  <signal name="Seeked"><arg name="Position" type="x"/></signal>
+  <property name="PlaybackStatus" type="s" access="read"/>
+  <property name="LoopStatus" type="s" access="readwrite"/>
+  <property name="Rate" type="d" access="read"/>
+  <property name="Shuffle" type="b" access="readwrite"/>
+  <property name="Metadata" type="a{sv}" access="read"/>
+  <property name="Volume" type="d" access="read"/><property name="Position" type="x" access="read"/>
+  <property name="MinimumRate" type="d" access="read"/><property name="MaximumRate" type="d" access="read"/>
+  <property name="CanGoNext" type="b" access="read"/><property name="CanGoPrevious" type="b" access="read"/>
+  <property name="CanPlay" type="b" access="read"/><property name="CanPause" type="b" access="read"/>
+  <property name="CanSeek" type="b" access="read"/><property name="CanControl" type="b" access="read"/>
+</interface></node>"""
+
+
+def discover(seconds=1.5):
+    """Broadcast a question on the LAN; every Clanker's Liner Notes server answers."""
+    found = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.settimeout(0.3)
+        end = time.monotonic() + seconds
+        for target in ("255.255.255.255", "127.0.0.1"):
+            try:
+                s.sendto(b"LINER?", (target, PORT))
+            except OSError:
+                pass
+        while time.monotonic() < end:
+            try:
+                data, addr = s.recvfrom(2048)
+                m = json.loads(data)
+            except (OSError, ValueError):
+                continue
+            if isinstance(m, dict) and m.get("app") == "liner":
+                name = str(m.get("name", addr[0]))[:80]
+                # The same server can answer on loopback and on the LAN.
+                if name not in found or addr[0] == "127.0.0.1":
+                    found[name] = f"http://{addr[0]}:{int(m.get('port', PORT))}"
+    return sorted(found.items())
+
+
+def normalize(address):
+    """'musicbox' -> 'http://musicbox:4680'"""
+    a = address.strip().rstrip("/")
+    if not a:
+        return None
+    u = urlsplit(a if "://" in a else "http://" + a)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return None
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    try:
+        port = u.port or (443 if u.scheme == "https" else PORT)
+    except ValueError:
+        return None
+    return f"{u.scheme}://{host}:{port}"
+
+
+class Remote:
+    """Live player state from the server, plus commands back to it."""
+
+    def __init__(self, on_change, on_seek):
+        self.session = Soup.Session()
+        self.on_change, self.on_seek = on_change, on_seek
+        self.base = self.ws = None
+        self.player, self.stamp, self.serial = {}, 0.0, 0
+
+    def connect(self, base):
+        self.serial += 1
+        self.base = base
+        if self.ws:
+            self.ws.close(1000, None)
+        self.ws = None
+        self._open(self.serial)
+
+    def _open(self, serial):
+        if serial != self.serial or not self.base:
+            return False
+        msg = Soup.Message.new("GET", self.base.replace("http", "ws", 1) + "/ws")
+        self.session.websocket_connect_async(msg, None, None, GLib.PRIORITY_DEFAULT, None,
+                                             self._opened, serial)
+        return False
+
+    def _opened(self, session, result, serial):
+        try:
+            ws = session.websocket_connect_finish(result)
+        except GLib.Error:
+            GLib.timeout_add_seconds(5, self._open, serial)
+            return
+        if serial != self.serial:
+            ws.close(1000, None)
+            return
+        self.ws = ws
+        ws.set_max_incoming_payload_size(32 << 20)
+        ws.connect("message", self._message)
+        ws.connect("closed", lambda *_: GLib.timeout_add_seconds(3, self._open, serial))
+
+    def _message(self, _ws, _kind, data):
+        try:
+            p = json.loads(data.get_data()).get("player")
+        except ValueError:
+            return
+        if not p:
+            return
+        before, expected = self.track(), self.position()
+        self.player.update(p)
+        self.stamp = time.monotonic()
+        self.on_change()
+        if self.track() and before and self.track()["qid"] == before["qid"] \
+                and abs(self.position() - expected) > 1.5:
+            self.on_seek(self.position())
+
+    def track(self):
+        q, i = self.player.get("queue") or [], self.player.get("index", -1)
+        return q[i] if 0 <= i < len(q) else None
+
+    def position(self):
+        p = self.player
+        moving = p.get("state") == "playing" and p.get("stream")
+        return p.get("position", 0) + (time.monotonic() - self.stamp if moving else 0)
+
+    def send(self, path, **body):
+        if not self.base:
+            return
+        msg = Soup.Message.new("POST", f"{self.base}/api/{path}")
+        msg.set_request_body_from_bytes("application/json",
+                                        GLib.Bytes.new(json.dumps(body).encode()))
+        self.session.send_and_read_async(msg, GLib.PRIORITY_DEFAULT, None, self._sent)
+
+    @staticmethod
+    def _sent(session, result):
+        try:
+            session.send_and_read_finish(result)
+        except GLib.Error as e:
+            print("command failed:", e.message, file=sys.stderr)
+
+
+class Mpris:
+    PATH = "/org/mpris/MediaPlayer2"
+    PLAYER = "org.mpris.MediaPlayer2.Player"
+
+    def __init__(self, app):
+        self.app, self.remote = app, app.remote
+        self.bus = None
+        Gio.bus_own_name(Gio.BusType.SESSION, "org.mpris.MediaPlayer2.liner",
+                         Gio.BusNameOwnerFlags.NONE, self._ready, None, None)
+
+    def _ready(self, bus, _name):
+        for iface in Gio.DBusNodeInfo.new_for_xml(MPRIS_XML).interfaces:
+            bus.register_object(self.PATH, iface, self._call, self._get, self._set)
+        self.bus = bus
+
+    def _call(self, _bus, _sender, _path, _iface, method, params, reply):
+        r, args = self.remote, params.unpack()
+        if method == "Raise":
+            self.app.window.present()
+        elif method == "Quit":
+            self.app.quit()
+        elif method == "Seek":
+            r.send("player/seek", position=max(0, r.position() + args[0] / 1e6))
+        elif method == "SetPosition":
+            r.send("player/seek", position=args[1] / 1e6)
+        elif method in ("Next", "Previous", "Pause", "Play", "Stop", "PlayPause"):
+            r.send("player/" + {"PlayPause": "toggle"}.get(method, method.lower()))
+        reply.return_value(None)
+
+    def _get(self, _bus, _sender, _path, _iface, prop):
+        return self._properties()[prop]
+
+    def _set(self, _bus, _sender, _path, _iface, prop, value):
+        if prop == "Shuffle":
+            self.remote.send("player/shuffle", on=value.unpack())
+        elif prop == "LoopStatus":
+            mode = {"None": "off", "Track": "one", "Playlist": "all"}.get(value.unpack())
+            if mode:
+                self.remote.send("player/repeat", mode=mode)
+        return True
+
+    def _properties(self):
+        r, p, t, V = self.remote, self.remote.player, self.remote.track(), GLib.Variant
+        meta = {"mpris:trackid": V("o", "/org/mpris/MediaPlayer2/TrackList/NoTrack")}
+        if t:
+            meta = {"mpris:trackid": V("o", f"/io/github/liner/{t['qid']}"),
+                    "mpris:length": V("x", int((t.get("duration") or 0) * 1e6)),
+                    "xesam:title": V("s", t["title"]), "xesam:artist": V("as", [t["artist"]]),
+                    "xesam:album": V("s", t.get("album") or "")}
+            if t.get("cover"):
+                meta["mpris:artUrl"] = V("s", f"{r.base}/art/{t['cover']}?s=640")
+        yes, no = V("b", True), V("b", False)
+        any_ = V("b", bool(p.get("queue")))
+        return {
+            "CanQuit": yes, "CanRaise": yes, "HasTrackList": no, "Identity": V("s", "Clanker's Liner Notes"),
+            "DesktopEntry": V("s", "liner-desktop"), "SupportedUriSchemes": V("as", []),
+            "SupportedMimeTypes": V("as", []),
+            "PlaybackStatus": V("s", str(p.get("state", "stopped")).capitalize()),
+            "LoopStatus": V("s", {"one": "Track", "all": "Playlist"}.get(p.get("repeat"), "None")),
+            "Shuffle": V("b", bool(p.get("shuffle"))), "Metadata": V("a{sv}", meta),
+            "Position": V("x", int(r.position() * 1e6)), "Volume": V("d", 1.0),
+            "Rate": V("d", 1.0), "MinimumRate": V("d", 1.0), "MaximumRate": V("d", 1.0),
+            "CanGoNext": any_, "CanGoPrevious": any_, "CanPlay": any_, "CanPause": any_,
+            "CanSeek": V("b", bool(t)), "CanControl": yes}
+
+    def changed(self):
+        if not self.bus:
+            return
+        props = self._properties()
+        keys = ("PlaybackStatus", "LoopStatus", "Shuffle", "Metadata", "CanGoNext",
+                "CanGoPrevious", "CanPlay", "CanPause", "CanSeek")
+        self.bus.emit_signal(None, self.PATH, "org.freedesktop.DBus.Properties",
+                             "PropertiesChanged", GLib.Variant("(sa{sv}as)", (
+                                 self.PLAYER, {k: props[k] for k in keys}, [])))
+
+    def seeked(self, position):
+        if self.bus:
+            self.bus.emit_signal(None, self.PATH, self.PLAYER, "Seeked",
+                                 GLib.Variant("(x)", (int(position * 1e6),)))
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.window = None
+        self.base = None
+        try:
+            self.config = json.loads(CONFIG.read_text())
+        except (OSError, ValueError):
+            self.config = {}
+        self.remote = Remote(lambda: self.mpris.changed(), lambda pos: self.mpris.seeked(pos))
+
+    def do_command_line(self, cmd):
+        args = cmd.get_arguments()[1:]
+        if args and args[0] in ("-h", "--help"):
+            print("Usage: liner-desktop [SERVER]\n\nSERVER is a name or address such as "
+                  "musicbox or 192.168.1.20:4680.\nWithout it, the last server is used.")
+            return 0
+        self.activate()
+        if args:
+            base = normalize(args[0])
+            self.open(base) if base else self.choose("That is not a valid address.")
+        return 0
+
+    def do_activate(self):
+        if self.window:
+            self.window.present()
+            return
+        self.mpris = Mpris(self)
+        self._build()
+        self.window.show_all()
+        if self.config.get("server"):
+            self.open(self.config["server"])
+        else:
+            self.choose()
+
+    # -- window ------------------------------------------------------------
+
+    def _build(self):
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+        w = self.window = Gtk.ApplicationWindow(application=self, title="Clanker's Liner Notes")
+        w.set_default_size(*self.config.get("size", [1280, 820]))
+        w.set_icon_name("liner-desktop")
+        if self.config.get("maximized"):
+            w.maximize()
+        w.connect("delete-event", self._save_window)
+        w.connect("key-press-event", self._key)
+
+        bar = Gtk.HeaderBar(show_close_button=True, title="Clanker's Liner Notes")
+        w.set_titlebar(bar)
+        self.bar = bar
+        menu = Gio.Menu()
+        for label, action, fn in (("Change server…", "servers", lambda *_: self.choose()),
+                                  ("Reload", "reload", lambda *_: self.web.reload()),
+                                  ("Quit", "quit", lambda *_: self.quit())):
+            a = Gio.SimpleAction.new(action, None)
+            a.connect("activate", fn)
+            self.add_action(a)
+            menu.append(label, f"app.{action}")
+        self.set_accels_for_action("app.quit", ["<Ctrl>q"])
+        self.set_accels_for_action("app.reload", ["F5", "<Ctrl>r"])
+        button = Gtk.MenuButton(menu_model=menu, image=Gtk.Image.new_from_icon_name(
+            "open-menu-symbolic", Gtk.IconSize.BUTTON))
+        button.get_accessible().set_name("Menu")
+        bar.pack_end(button)
+
+        DATA.mkdir(parents=True, exist_ok=True)
+        manager = WebKit2.WebsiteDataManager(base_data_directory=str(DATA),
+                                             base_cache_directory=str(DATA / "cache"))
+        self.web = WebKit2.WebView(web_context=WebKit2.WebContext(website_data_manager=manager))
+        self.web.set_background_color(Gdk.RGBA(0.063, 0.09, 0.106, 1))
+        if self.config.get("zoom"):
+            self.web.set_zoom_level(self.config["zoom"])
+        self.web.connect("decide-policy", self._policy)
+        self.web.connect("load-failed", self._failed)
+        self.web.connect("context-menu", lambda *_: True)
+
+        self.chooser = self._build_chooser()
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.stack.add_named(self.chooser, "chooser")
+        self.stack.add_named(self.web, "web")
+        w.add(self.stack)
+
+    def _build_chooser(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, halign=Gtk.Align.CENTER,
+                      valign=Gtk.Align.CENTER, width_request=420, margin=24)
+        title = Gtk.Label(xalign=0)
+        title.set_markup("<span size='x-large' weight='bold'>Choose a Clanker's Liner Notes server</span>")
+        self.message = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        self.servers = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.servers.connect("row-activated", lambda _l, row: self.open(row.base))
+        frame = Gtk.Frame()
+        frame.add(self.servers)
+        self.search = Gtk.Button(label="Search again")
+        self.search.connect("clicked", lambda *_: self._search())
+        row = Gtk.Box(spacing=8)
+        self.entry = Gtk.Entry(placeholder_text="Name or address, e.g. 192.168.1.20", hexpand=True)
+        go = Gtk.Button(label="Connect")
+        go.get_style_context().add_class("suggested-action")
+        for widget, signal in ((self.entry, "activate"), (go, "clicked")):
+            widget.connect(signal, lambda *_: self._manual())
+        row.pack_start(self.entry, True, True, 0)
+        row.pack_start(go, False, False, 0)
+        for x in (title, self.message, frame, self.search, row):
+            box.pack_start(x, False, False, 0)
+        return box
+
+    def _manual(self):
+        base = normalize(self.entry.get_text())
+        if base:
+            self.open(base)
+        else:
+            self.message.set_text("Enter the server's name or IP address.")
+
+    def choose(self, message=None):
+        self.stack.set_visible_child_name("chooser")
+        self.bar.set_subtitle(None)
+        self.note = message
+        self._search()
+
+    def _search(self):
+        self.message.set_text(self.note or "Looking on your network…")
+        self.search.set_sensitive(False)
+
+        def work():
+            GLib.idle_add(self._found, discover())
+        threading.Thread(target=work, daemon=True).start()
+
+    def _found(self, servers):
+        for row in self.servers.get_children():
+            self.servers.remove(row)
+        for name, base in servers:
+            row = Gtk.ListBoxRow()
+            row.base = base
+            label = Gtk.Label(xalign=0, margin=12)
+            label.set_markup(f"<b>{GLib.markup_escape_text(name)}</b>  "
+                             f"{GLib.markup_escape_text(base.split('://')[1])}")
+            row.add(label)
+            self.servers.add(row)
+        self.servers.get_parent().set_visible(bool(servers))
+        self.servers.show_all()
+        self.search.set_sensitive(True)
+        if not self.note:
+            self.message.set_text(
+                "Music plays on the server you pick, not on this computer." if servers else
+                "No server answered. Check that it is running and on this network, "
+                "or enter its address.")
+        self.note = None
+        return False
+
+    def open(self, base):
+        self.base = base
+        self.bar.set_subtitle(base.split("://")[1])
+        self.stack.set_visible_child_name("web")
+        self.web.load_uri(base + "/")
+        self.remote.connect(base)
+        self.config["server"] = base
+        self._save()
+
+    def _failed(self, _web, _event, uri, error):
+        if error.matches(WebKit2.NetworkError.quark(), WebKit2.NetworkError.CANCELLED):
+            return False
+        self.choose(f"{urlsplit(uri).netloc} is not answering.")
+        return True
+
+    def _policy(self, _web, decision, kind):
+        """Keep the server in this window; everything else goes to the browser."""
+        if kind == WebKit2.PolicyDecisionType.RESPONSE:
+            return False
+        uri = decision.get_navigation_action().get_request().get_uri()
+        if uri.startswith(self.base + "/") and "/download/" not in uri \
+                and kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            return False
+        if uri.startswith(("http://", "https://")):
+            Gtk.show_uri_on_window(self.window, uri, Gdk.CURRENT_TIME)
+        elif uri == "about:blank":
+            return False
+        decision.ignore()
+        return True
+
+    def _key(self, _w, e):
+        if not e.state & Gdk.ModifierType.CONTROL_MASK:
+            return False
+        step = {Gdk.KEY_plus: 0.1, Gdk.KEY_equal: 0.1, Gdk.KEY_minus: -0.1}.get(e.keyval)
+        if step is None and e.keyval != Gdk.KEY_0:
+            return False
+        z = 1.0 if step is None else max(0.6, min(2.0, self.web.get_zoom_level() + step))
+        self.web.set_zoom_level(z)
+        self.config["zoom"] = z
+        self._save()
+        return True
+
+    def _save_window(self, *_):
+        self.config["maximized"] = self.window.is_maximized()
+        if not self.window.is_maximized():
+            self.config["size"] = list(self.window.get_size())
+        self._save()
+        return False
+
+    def _save(self):
+        CONFIG.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(json.dumps(self.config))
+
+
+if __name__ == "__main__":
+    # Some GPU drivers show a blank WebKit window with the DMA-BUF renderer.
+    os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+    GLib.set_prgname("liner-desktop")
+    sys.exit(App().run(sys.argv))

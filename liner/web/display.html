@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clanker's Liner Notes display</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/display.css">
+<script type="module" src="/js/display.js"></script>
+</head>
+<body class="idle">
+<div id="back" aria-hidden="true">
+  <div id="record"><div id="disc"></div><div id="shine"></div><div id="label"></div><div id="arm"></div></div>
+  <canvas id="bars" width="960" height="360"></canvas>
+</div>
+<main id="now">
+  <section id="song"><div id="cover"></div><div id="text"></div></section>
+  <section id="next" aria-label="Up next"></section>
+  <footer id="progress">
+    <span id="elapsed"></span>
+    <div><div id="track"><div id="fill"></div></div><div id="status"></div></div>
+    <span id="left"></span>
+  </footer>
+</main>
+<section id="idle"></section>
+<div id="toasts"></div>
+</body>
+</html>

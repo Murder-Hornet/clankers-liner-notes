@@ -1,0 +1,407 @@
+"""HTTP API, WebSocket updates, static web app and LAN discovery."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import os
+import socket
+import sys
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+from . import __version__, receiver
+from .art import ArtStore
+from .connections import connections
+from .db import Database
+from .enrich import Enricher
+from .library import Library
+from .player import Player
+from .scanner import Scanner
+
+log = logging.getLogger("liner")
+WEB = Path(__file__).parent / "web"
+DISCOVERY_QUERY = b"LINER?"
+_LOCAL_SUFFIXES = (".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain", ".ts.net")
+
+
+def host_allowed(host: str, extra: list[str]) -> bool:
+    """Only answer to names that can belong to a home network. This stops a
+    public web page from reaching the server through DNS rebinding."""
+    name = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+    name = name.strip("[]").lower().rstrip(".")
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return "." not in name or name.endswith(_LOCAL_SUFFIXES) or name in extra
+
+
+def lan_address() -> str:
+    """The address other machines would use. No packet is sent."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            return s.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+
+
+BACKGROUNDS = ("still", "record", "spectrum", "none")  # behind the now-playing screen
+
+
+class App:
+    def __init__(self, data: Path, port: int):
+        data.mkdir(parents=True, exist_ok=True)
+        self.port = port
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.sockets: set[web.WebSocketResponse] = set()
+        self.displays: set[web.WebSocketResponse] = set()  # always-on screens; they only watch
+        self._spectra: dict[int, bytes] = {}  # the last few songs
+        self._analysing = asyncio.Lock()
+        self.db = Database(data / "liner.db")
+        self.art = ArtStore(data / "art")
+        self.library = Library(self.db)
+        self.scanner = Scanner(self.db, self.art, self.notify)
+        self.enricher = Enricher(self.db, self.art, self.notify, self.scanner.reindex)
+        self.player = Player(self.db, self.notify, self.enricher.now_playing)
+        self.receiver = receiver.Receiver(self.db, self.notify, lambda: bool(self.sockets - self.displays))
+
+    # -- push updates ------------------------------------------------------
+
+    def notify(self, **message):
+        """Safe to call from any thread."""
+        if self.loop and not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self._broadcast, message)
+
+    def _broadcast(self, message: dict):
+        text = json.dumps(message)
+        for ws in list(self.sockets):
+            asyncio.ensure_future(self._push(ws, text))
+
+    async def _push(self, ws, text):
+        try:
+            await asyncio.wait_for(ws.send_str(text), 5)
+        except (ConnectionError, asyncio.TimeoutError, RuntimeError):
+            self.sockets.discard(ws)
+
+    async def websocket(self, request):
+        ws = web.WebSocketResponse(heartbeat=20, compress=True)
+        await ws.prepare(request)
+        if request.query.get("view") == "display":
+            self.displays.add(ws)
+        self.sockets.add(ws)
+        try:
+            await ws.send_str(json.dumps({
+                "hello": {"version": __version__, "name": socket.gethostname(),
+                          "address": f"http://{lan_address()}:{self.port}"},
+                "display": self.db.get("display_background", BACKGROUNDS[0]),
+                "player": await asyncio.to_thread(self.player.snapshot),
+                "scan": self.scanner.status, "receiver": self.receiver.snapshot()}))
+            async for msg in ws:
+                if msg.type is WSMsgType.ERROR:
+                    break
+        finally:
+            self.sockets.discard(ws)
+            self.displays.discard(ws)
+        return ws
+
+    # -- lifecycle ---------------------------------------------------------
+
+    async def startup(self, _):
+        self.loop = asyncio.get_running_loop()
+        self.enricher.start()
+        self.receiver.start()
+        self._tasks = [asyncio.create_task(self._periodic_scan())]
+        try:
+            self._discovery, _ = await self.loop.create_datagram_endpoint(
+                lambda: Discovery(self.port), local_addr=("0.0.0.0", self.port))
+        except OSError as e:
+            self._discovery = None
+            log.warning("LAN discovery is off: %s", e)
+
+    async def shutdown(self, _):
+        for ws in list(self.sockets):
+            await ws.close()
+
+    async def cleanup(self, _):
+        for t in self._tasks:
+            t.cancel()
+        if self._discovery:
+            self._discovery.close()
+        self.enricher.stop()
+        self.receiver.stop()
+        await asyncio.to_thread(self.player.close)
+
+    async def _periodic_scan(self):
+        while True:
+            await self.run_scan()
+            await asyncio.sleep(60 * max(5, self.db.get("rescan_minutes", 30)))
+
+    async def run_scan(self):
+        if await asyncio.to_thread(self.scanner.scan):
+            self.enricher.wake()
+
+    # -- application -------------------------------------------------------
+
+    def build(self) -> web.Application:
+        app = web.Application(middlewares=[self.guard], client_max_size=4 << 20)
+        app.on_startup.append(self.startup)
+        app.on_shutdown.append(self.shutdown)
+        app.on_cleanup.append(self.cleanup)
+        r = app.router
+        L, P, S, R = self.library, self.player, self.scanner, self.receiver
+
+        def get(path, fn):
+            r.add_get(path, self._json(fn))
+
+        def post(path, fn):
+            r.add_post(path, self._json(fn, body=True))
+
+        def num(q, k, default, top=1000):
+            try:
+                return max(0, min(top, int(q.get(k, default))))
+            except ValueError:
+                return default
+
+        get("/api/info", lambda q, m: {"app": "liner", "version": __version__,
+                                       "name": socket.gethostname()})
+        get("/api/player", lambda q, m: P.snapshot())
+        get("/api/home", lambda q, m: L.home())
+        get("/api/albums", lambda q, m: L.albums(q.get("sort", "artist"), num(q, "offset", 0, 10**9),
+                                                 num(q, "limit", 120), q.get("dir"), q))
+        get("/api/albums/total", lambda q, m: L.albums_total(q))
+        get("/api/genres", lambda q, m: L.genres())
+        get("/api/albums/{id}", lambda q, m: L.album(m["id"]))
+        get("/api/albums/{id}/candidates",
+            lambda q, m: self.enricher.candidates(m["id"], q.get("q", "")))
+        post("/api/albums/{id}/identify",
+             lambda b, m: self.enricher.identify_as(m["id"], str(b["release"])))
+        get("/api/artists", lambda q, m: L.artists())
+        get("/api/artists/{id}", lambda q, m: L.artist(m["id"]))
+        get("/api/tracks", lambda q, m: L.tracks(q.get("sort", "title"), num(q, "offset", 0, 10**9),
+                                                 num(q, "limit", 200), q.get("dir"), q))
+        get("/api/tracks/total", lambda q, m: L.tracks_total(q))
+        get("/api/tracks/facets", lambda q, m: L.track_facets())
+        get("/api/tracks/{id}/connections", lambda q, m: connections(self.db, m["id"]))
+        get("/api/search", lambda q, m: L.search(q.get("q", "")))
+
+        get("/api/playlists", lambda q, m: L.playlists())
+        get("/api/playlists/{id}", lambda q, m: L.playlist(m["id"]))
+        post("/api/playlists", self._new_playlist)
+        post("/api/playlists/{id}/rename", self._changes_playlists(
+            lambda b, m: L.rename_playlist(m["id"], b["name"])))
+        post("/api/playlists/{id}/delete", self._changes_playlists(
+            lambda b, m: L.delete_playlist(m["id"])))
+        post("/api/playlists/{id}/add", self._changes_playlists(
+            lambda b, m: L.add_to_playlist(m["id"], L.resolve(b))))
+        post("/api/playlists/{id}/items", self._changes_playlists(
+            lambda b, m: L.set_playlist_items(m["id"], [int(i) for i in b["items"]])))
+
+        post("/api/play", lambda b, m: P.play(L.resolve(b), int(b.get("start", 0)), b.get("shuffle")))
+        post("/api/queue/add", lambda b, m: P.add(L.resolve(b), bool(b.get("next"))))
+        post("/api/queue/remove", lambda b, m: P.remove(b["qid"]))
+        post("/api/queue/move", lambda b, m: P.move(b["qid"], int(b["to"])))
+        post("/api/queue/jump", lambda b, m: P.jump(b["qid"]))
+        post("/api/queue/clear", lambda b, m: P.clear())
+        for name, fn in {"toggle": P.toggle, "play": P.resume, "pause": P.pause, "next": P.next,
+                         "previous": P.previous, "stop": P.stop}.items():
+            post(f"/api/player/{name}", lambda b, m, fn=fn: fn())
+        post("/api/player/seek", lambda b, m: P.seek(float(b["position"])))
+        post("/api/player/repeat", lambda b, m: P.set_repeat(b["mode"]))
+        post("/api/player/shuffle", lambda b, m: P.set_shuffle(bool(b["on"])))
+        post("/api/player/volume", lambda b, m: P.set_volume(int(b["percent"])))
+
+        get("/api/devices", lambda q, m: P.devices())
+        post("/api/output", lambda b, m: P.select_output(b["id"]))
+        post("/api/output/prefs", lambda b, m: P.set_output_prefs(b["id"], **{
+            k: bool(b[k]) for k in ("allow_conversion", "volume_control", "dop") if k in b}))
+
+        get("/api/receiver", lambda q, m: {"receiver": R.snapshot(), "auto": R.auto})
+        post("/api/receiver", lambda b, m: R.configure(b.get("host"), b.get("limit")))
+        post("/api/receiver/find", lambda b, m: {"found": receiver.find()})
+        post("/api/receiver/step", lambda b, m: R.step(float(b["db"])))
+        post("/api/receiver/mute", lambda b, m: R.mute(bool(b["on"])))
+        post("/api/receiver/forget", lambda b, m: R.forget())
+
+        get("/api/library", lambda q, m: self._library_info())
+        get("/api/browse", lambda q, m: self._browse(q.get("path")))
+        post("/api/library/roots", self._add_root)
+        post("/api/library/roots/remove", self._remove_root)
+        post("/api/library/scan", lambda b, m: self._start_scan())
+        post("/api/library/settings", self._settings)
+        post("/api/refresh", lambda b, m: self.enricher.refresh(b["kind"], int(b["id"])))
+
+        r.add_get("/ws", self.websocket)
+        r.add_get("/api/tracks/{id}/spectrum", self._spectrum)
+        r.add_get("/art/{key}", self._art)
+        r.add_get("/download/liner-desktop.deb", self._deb)
+        r.add_get("/", self._index)
+        r.add_get("/display", self._display)
+        r.add_static("/", WEB)
+        return app
+
+    @web.middleware
+    async def guard(self, request, handler):
+        if not host_allowed(request.host, self.db.get("allowed_hosts", [])):
+            raise web.HTTPForbidden(text="This host name is not allowed. See README: allowed hosts.")
+        origin = request.headers.get("Origin")
+        if origin and origin.split("://", 1)[-1] != request.host:
+            raise web.HTTPForbidden(text="Cross-site requests are not allowed.")
+        if request.method == "POST" and request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(text="Send JSON.")
+        resp = await handler(request)
+        if not resp.prepared:
+            resp.headers.setdefault("Cache-Control", "no-cache")
+            resp.headers["X-Content-Type-Options"] = "nosniff"
+            resp.headers["X-Frame-Options"] = "SAMEORIGIN"
+        return resp
+
+    def _json(self, fn, body=False):
+        async def handler(request):
+            m = {k: int(v) if v.isdigit() else -1 for k, v in request.match_info.items()}
+            try:
+                arg = (await request.json() if request.can_read_body else {}) if body else request.query
+                if body and not isinstance(arg, dict):
+                    raise ValueError("Send a JSON object.")
+                result = await asyncio.to_thread(fn, arg, m)
+            except KeyError as e:
+                return web.json_response({"error": f"Missing field {e}."}, status=400)
+            except (ValueError, TypeError) as e:
+                return web.json_response({"error": str(e)}, status=400)
+            if result is None and not body:
+                return web.json_response({"error": "Not found."}, status=404)
+            return web.json_response({"ok": True} if result is None else result)
+        return handler
+
+    # -- handlers ----------------------------------------------------------
+
+    def _new_playlist(self, b, _):
+        ids = self.library.resolve(b) if set(b) & {"tracks", "album", "artist", "playlist"} else []
+        pid = self.library.create_playlist(b["name"], ids)
+        self.notify(playlists=True)
+        return {"id": pid}
+
+    def _changes_playlists(self, fn):
+        def run(b, m):
+            fn(b, m)
+            self.notify(playlists=True)
+        return run
+
+    def _library_info(self):
+        return {"roots": self.db.all("SELECT * FROM roots ORDER BY path"),
+                "counts": self.library.counts(), "scan": self.scanner.status,
+                "enrich": self.enricher.progress(), "online": self.db.get("online", True),
+                "receiver_auto": self.receiver.auto,
+                "display": self.db.get("display_background", BACKGROUNDS[0]),
+                "desktop_package": self._deb_path() is not None,
+                "home": str(Path.home())}
+
+    def _settings(self, b, _):
+        if "online" in b:
+            self.db.set("online", bool(b["online"]))
+            self.enricher.wake()
+        if "display" in b:
+            if b["display"] not in BACKGROUNDS:
+                raise ValueError("Unknown background.")
+            self.db.set("display_background", b["display"])
+            self.notify(display=b["display"])
+
+    async def _spectrum(self, request):
+        """See spectrum.py. One song at a time, and the last few are kept."""
+        try:
+            track = int(request.match_info["id"])
+        except ValueError:
+            raise web.HTTPNotFound
+        async with self._analysing:
+            if track not in self._spectra:
+                path = await asyncio.to_thread(self.db.value, "SELECT path FROM tracks WHERE id=?", track)
+                if not path:
+                    raise web.HTTPNotFound
+                p = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "liner.spectrum", path, cwd=Path(__file__).parent.parent,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                try:
+                    out, _ = await asyncio.wait_for(p.communicate(), 120)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    p.kill()
+                    raise
+                if p.returncode:
+                    raise web.HTTPNotFound
+                while len(self._spectra) >= 4:
+                    self._spectra.pop(next(iter(self._spectra)))
+                self._spectra[track] = out
+            data = self._spectra[track]
+        return web.Response(body=data, content_type="application/octet-stream")
+
+    @staticmethod
+    def _browse(path):
+        """Folder names only, for choosing where the music lives."""
+        p = Path(path or Path.home()).resolve()
+        try:
+            dirs = sorted((d.name for d in p.iterdir()
+                           if d.is_dir() and not d.name.startswith(".")), key=str.casefold)
+        except OSError as e:
+            raise ValueError(e.strerror or str(e))
+        return {"path": str(p), "parent": None if p.parent == p else str(p.parent), "dirs": dirs}
+
+    def _start_scan(self):
+        asyncio.run_coroutine_threadsafe(self.run_scan(), self.loop)
+
+    def _add_root(self, b, _):
+        self.scanner.add_root(b["path"])
+        self._start_scan()
+
+    def _remove_root(self, b, _):
+        self.scanner.remove_root(int(b["id"]))
+        self.notify(scan=self.scanner.status)
+
+    async def _art(self, request):
+        try:
+            size = int(request.query.get("s", 320))
+        except ValueError:
+            size = 320
+        p = await asyncio.to_thread(self.art.sized, request.match_info["key"], size)
+        if not p:
+            raise web.HTTPNotFound
+        return web.FileResponse(p, headers={
+            "Content-Type": "image/webp", "Cache-Control": "public, max-age=31536000, immutable"})
+
+    async def _index(self, _):
+        return web.FileResponse(WEB / "index.html")
+
+    async def _display(self, _):
+        return web.FileResponse(WEB / "display.html")
+
+    @staticmethod
+    def _deb_path() -> Path | None:
+        for d in (Path(__file__).parent.parent / "dist", Path(os.environ.get("LINER_DIST", "/x"))):
+            if (d / "liner-desktop.deb").exists():
+                return d / "liner-desktop.deb"
+        return None
+
+    async def _deb(self, _):
+        p = self._deb_path()
+        if not p:
+            raise web.HTTPNotFound
+        return web.FileResponse(p, headers={
+            "Content-Type": "application/vnd.debian.binary-package",
+            "Content-Disposition": 'attachment; filename="liner-desktop.deb"'})
+
+
+class Discovery(asyncio.DatagramProtocol):
+    """Answers the desktop client's 'is anyone there?' broadcast."""
+
+    def __init__(self, port: int):
+        self.port = port
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        if data.strip() == DISCOVERY_QUERY:
+            self.transport.sendto(json.dumps({
+                "app": "liner", "name": socket.gethostname(), "port": self.port}).encode(), addr)

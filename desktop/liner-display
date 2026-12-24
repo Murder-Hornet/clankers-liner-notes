@@ -1,0 +1,58 @@
+#!/usr/bin/python3
+"""Shows the Clanker's Liner Notes now-playing screen, and nothing else, on the server's own monitor.
+
+Runs inside the "cage" kiosk; see packaging/install-display.sh.
+"""
+
+import os
+import sys
+import threading
+from pathlib import Path
+
+# There is no mouse here, but many keyboards also count as one. The only pointer
+# image this program can find is an invisible one.
+os.environ["XCURSOR_PATH"] = str(Path(__file__).resolve().parent / "no-cursor")
+os.environ["XCURSOR_THEME"] = "default"
+
+import gi
+
+gi.require_version("Gdk", "3.0")  # noqa: E402
+gi.require_version("Gtk", "3.0")
+gi.require_version("WebKit2", "4.1")
+from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
+
+URL = sys.argv[1] if len(sys.argv) > 1 else "http://localhost:4680/display"
+DARK = Gdk.RGBA(10 / 255, 15 / 255, 18 / 255, 1)
+
+view = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
+view.set_background_color(DARK)
+view.connect("context-menu", lambda *a: True)
+
+# On a very busy machine the browser can hang while starting and never ask for the
+# page. Its first answer, good or bad, calls this off; otherwise the service starts over.
+hung = threading.Timer(90, os._exit, [1])
+hung.daemon = True
+hung.start()
+
+
+def retry(*_):
+    hung.cancel()
+    GLib.timeout_add_seconds(3, lambda: view.load_uri(URL))  # returns None, so it runs once
+    return True  # no built-in error page; the screen stays dark until Clanker's Liner Notes answers
+
+
+view.connect("load-failed", retry)
+view.connect("load-changed", lambda v, e: e == WebKit2.LoadEvent.COMMITTED and hung.cancel())
+view.connect("web-process-terminated", retry)
+
+Gtk.Settings.get_default().set_property("gtk-cursor-theme-name", "default")
+window = Gtk.Window()
+window.set_decorated(False)  # cage makes it fill the screen; asking for full screen crashes cage 0.2
+window.add(view)
+window.connect("destroy", Gtk.main_quit)
+window.show_all()
+blank = Gdk.Cursor.new_for_display(window.get_display(), Gdk.CursorType.BLANK_CURSOR)
+for w in (window, view):
+    w.get_window().set_cursor(blank)
+view.load_uri(URL)
+Gtk.main()

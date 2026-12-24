@@ -1,0 +1,96 @@
+/* The screen on the server itself, never touched. Sized for a 55-inch TV seen from 12 feet:
+   there, 1u is about half an inch, and text under 1.9u becomes hard to read. */
+@font-face { font-family: "Schibsted Grotesk"; src: url("/fonts/SchibstedGrotesk.ttf") format("truetype"); font-weight: 400 900; }
+:root {
+  color-scheme: dark;
+  --u: min(1vw, 1.777vh); /* one hundredth of the width of a 16:9 screen */
+  --tint: #7fa3a8; --ink: #f1f5f3; --dim: color-mix(in oklab, var(--tint) 34%, #b9c6c6);
+  --ground: oklch(from var(--tint) .24 calc(c * .45) h);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html { background: #0a0f12; }
+body { height: 100vh; overflow: hidden; cursor: none; user-select: none; color: var(--ink); background: var(--ground);
+  font: 400 calc(1.5 * var(--u))/1.25 "Schibsted Grotesk", "Noto Sans", "Noto Sans CJK JP", system-ui, sans-serif; transition: background-color 1.2s; }
+/* Behind everything: a record on a turntable, or the spectrum of the song. Only ever a shade off the ground. */
+#back { position: fixed; inset: 0; overflow: hidden; }
+#back > * { display: none; }
+[data-back="record"] #record, [data-back="still"] #record, [data-back="spectrum"] #bars { display: block; }
+.idle #back { display: none; }
+#record { position: absolute; left: 50%; top: 50%; width: calc(100 * var(--u)); height: calc(56 * var(--u)); transform: translate(-50%, -50%); }
+#record > * { position: absolute; }
+#disc, #shine, #label { left: calc(50 * var(--u)); top: calc(26 * var(--u)); border-radius: 50%; translate: -50% -50%; }
+#disc, #shine { width: calc(66 * var(--u)); height: calc(66 * var(--u)); }
+#disc { background:
+  radial-gradient(closest-side, transparent 98.6%, oklch(from var(--tint) .33 calc(c * .4) h) 99.2%, transparent 100%),
+  radial-gradient(closest-side, transparent 51.6%, #0003 51.9% 52.9%, transparent 53.2% 68.6%, #0003 68.9% 69.9%, transparent 70.2% 83.6%, #0003 83.9% 84.9%, transparent 85.2%),
+  repeating-radial-gradient(circle closest-side, #fff0 0 .5%, #ffffff0a .75%, #fff0 1%),
+  oklch(from var(--tint) .175 calc(c * .28) h); }
+/* The grooves catch the light in two wedges. Only the label turns: redrawing the whole disc kept a small graphics chip flat out. */
+#shine { background: conic-gradient(from 18deg, #fff0, #ffffff12 24deg, #fff0 52deg 178deg, #ffffff12 204deg, #fff0 232deg); }
+#label { width: calc(21 * var(--u)); height: calc(21 * var(--u)); overflow: hidden; animation: turn 7.2s steps(144) infinite; /* 20 a second */
+  background: oklch(from var(--tint) .29 calc(c * .7) h); box-shadow: 0 0 0 calc(.9 * var(--u)) oklch(from var(--tint) .155 calc(c * .28) h); }
+#label img { width: 100%; height: 100%; object-fit: cover; opacity: .17; filter: saturate(.7); }
+#label::after { content: ""; position: absolute; inset: 0; margin: auto; width: 6%; height: 6%; border-radius: 50%; background: var(--ground); }
+#arm { left: calc(91 * var(--u)); top: calc(3 * var(--u)); width: calc(41 * var(--u)); height: calc(.7 * var(--u)); margin-top: calc(-.35 * var(--u));
+  border-radius: 1em; background: oklch(from var(--tint) .36 calc(c * .35) h); transform-origin: 0 50%; transform: rotate(var(--arm, 100deg)); }
+#arm::before { content: ""; position: absolute; left: calc(-3 * var(--u)); top: 50%; width: calc(6 * var(--u)); height: calc(6 * var(--u)); translate: 0 -50%; border-radius: 50%; background: oklch(from var(--tint) .3 calc(c * .35) h); }
+#arm::after { content: ""; position: absolute; right: calc(-1 * var(--u)); top: 50%; width: calc(4 * var(--u)); height: calc(1.9 * var(--u)); translate: 0 -50%; rotate: 20deg; border-radius: calc(.35 * var(--u)); background: oklch(from var(--tint) .36 calc(c * .35) h); }
+.still #label { animation-play-state: paused; }
+[data-back="still"] #label { animation: none; rotate: -14deg; }
+@keyframes turn { to { transform: rotate(1turn); } }
+#bars { position: absolute; left: 0; bottom: 0; width: 100%; height: 78%; opacity: .13; }
+
+#now { position: relative; height: 100%; padding: calc(3 * var(--u)) calc(3.5 * var(--u)) calc(2.6 * var(--u)); display: grid;
+  grid: "song next" minmax(0, 1fr) "progress progress" auto / minmax(0, 1fr) calc(var(--list, 44) * var(--u)); gap: calc(2.4 * var(--u)) calc(3 * var(--u));
+  transform: translate(var(--sx, 0), var(--sy, 0)); }
+
+#now.mixed { --list: 50; } /* room for artists as well */
+
+#song { grid-area: song; display: flex; flex-direction: column; gap: calc(1.5 * var(--u)); min-height: 0; }
+#cover { flex: 1; min-height: 0; position: relative; }
+#cover > * { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: left bottom; animation: appear .8s; }
+#cover .none { width: auto; aspect-ratio: 1; right: auto; display: grid; place-items: center; background: color-mix(in oklab, var(--tint) 26%, #0a0f12); color: var(--dim); }
+#cover .none svg { width: 45%; height: 45%; stroke-width: .7; }
+@keyframes appear { from { opacity: 0; } }
+#text h1 { font-size: calc(4.8 * var(--u)); line-height: 1.05; font-weight: 780; letter-spacing: -.025em; text-wrap: balance; padding-bottom: .08em;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+#text h1.m { font-size: calc(4 * var(--u)); }
+#text h1.l { font-size: calc(3.2 * var(--u)); }
+#text p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#text .artist { margin-top: calc(.3 * var(--u)); font-size: calc(3 * var(--u)); font-weight: 600; }
+#text .album { font-size: calc(2.3 * var(--u)); color: var(--dim); }
+
+#next { grid-area: next; display: flex; flex-direction: column; min-height: 0; }
+#next h2 { font-size: calc(2.2 * var(--u)); font-weight: 700; margin-bottom: calc(.5 * var(--u)); display: flex; justify-content: space-between; align-items: baseline; }
+#next h2 span { font-size: calc(2 * var(--u)); font-weight: 400; color: var(--dim); }
+#next ol { list-style: none; flex: 1; min-height: 0; display: grid; grid-template: repeat(12, minmax(0, 1fr)) / minmax(0, 1fr); }
+#next li { display: flex; align-items: center; gap: calc(1.2 * var(--u)); border-top: 1px solid color-mix(in oklab, var(--tint) 30%, transparent); }
+#next b, #next small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: calc(2.35 * var(--u)); }
+#next b { font-weight: 620; flex: 0 1 auto; max-width: 100%; }
+#next small { color: var(--dim); flex: 1 1 0; min-width: 20%; text-align: right; }
+#next time { color: var(--dim); font-size: calc(2.35 * var(--u)); margin-left: auto; min-width: 2.9em; text-align: right; font-variant-numeric: tabular-nums; }
+#next p { color: var(--dim); font-size: calc(2.2 * var(--u)); }
+
+/* Times sit beside the bar, with the state of playback under it. */
+#progress { grid-area: progress; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; column-gap: calc(2.2 * var(--u)); align-items: center; }
+#track { height: calc(.9 * var(--u)); border-radius: 1em; overflow: hidden; background: color-mix(in oklab, var(--tint) 28%, transparent); }
+#fill { height: 100%; background: var(--tint); transform-origin: left; transform: scaleX(0); }
+#elapsed, #left { font-size: calc(3.8 * var(--u)); line-height: 1; font-weight: 680; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+#next i, #progress i { font-style: normal; font-variant-numeric: normal; }
+#status { margin-top: calc(.6 * var(--u)); height: 1.25em; text-align: center; font-size: calc(1.9 * var(--u)); color: var(--dim); }
+
+/* Nothing playing. Kept dark, and moved about so it does not burn in. */
+#idle { display: none; position: fixed; left: 50%; top: 50%; text-align: center; color: #8d9ea1; transform: translate(-50%, -50%) translate(var(--x, 0), var(--y, 0)); }
+#idle img { width: calc(11 * var(--u)); margin-bottom: calc(2 * var(--u)); opacity: .85; }
+#idle h1 { font-size: calc(3.8 * var(--u)); font-weight: 700; color: #c3cecd; margin-bottom: calc(.6 * var(--u)); }
+#idle p { font-size: calc(2.3 * var(--u)); }
+body.idle { background: #0a0f12; }
+.idle #now { display: none; }
+.idle #idle { display: block; }
+
+@media (orientation: portrait) {
+  :root { --u: min(1.75vw, 1vh); }
+  #now { grid: "song" minmax(0, 1.25fr) "next" minmax(0, 1fr) "progress" auto / minmax(0, 1fr); }
+  #next ol { grid-template-rows: none; grid-auto-rows: calc(3.7 * var(--u)); overflow: hidden; }
+}
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

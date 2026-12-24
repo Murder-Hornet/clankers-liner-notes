@@ -1,0 +1,155 @@
+# Clanker's Liner Notes
+
+A self-hosted music server and jukebox. It indexes the music on one Linux machine and
+plays it through that machine's audio output, untouched. You control it from a phone, a
+browser, or a Linux desktop app on any computer on your network.
+
+## Start
+
+```
+packaging/install-server.sh
+```
+
+This needs [uv](https://docs.astral.sh/uv/). It runs Clanker's Liner Notes as a background service for your user and prints the address.
+To try it without installing anything: `uv run liner`.
+
+1. Open the address, choose your music folder, and pick an output (bottom right).
+2. If a firewall is on, allow the port for your network, for example
+   `sudo ufw allow from 192.168.1.0/24 to any port 4680`. The rule covers both TCP (the app)
+   and UDP (automatic discovery).
+
+**Phone or tablet:** open the address and choose "Add to Home screen".
+
+**Linux desktop app:** download the `.deb` from Settings → Other devices, on any computer on the
+network, and install it with `sudo apt install ./liner-desktop.deb`. It finds the server by itself,
+or takes an address. Media keys and the desktop's sound applet control the server. On other
+distributions, copy `desktop/liner-desktop` and install PyGObject, GTK 3 and WebKitGTK 4.1.
+
+**Always-on machine:** a user service stops when you log out. For a headless box, run
+`sudo loginctl enable-linger $USER` and `sudo usermod -aG audio $USER`, then reboot.
+
+## Audio
+
+- **Direct outputs** open the hardware exclusively at each file's own sample rate. Samples reach
+  the driver exactly as stored. There is no volume scaling, normalization, crossfade, dither
+  or resampling in the code. The badge in the player bar shows the live signal path.
+- **Gapless:** consecutive tracks with the same sample rate are one continuous stream, even when
+  the bit depth differs. MP3 encoder padding is removed. When the sample rate changes, the hardware
+  clock must switch, so there is a short pause; no audio is lost.
+- **DSD** is converted to 176.4, 88.2 or 44.1 kHz PCM (the best the output takes), with no gain or
+  limiting, and labelled "Converted". If your DAC plays DSD, turn on "Send DSD unchanged (DoP)" for
+  it and the original bits reach it untouched.
+- **Formats an output cannot play** are refused with an explanation. You can allow conversion per
+  output if you prefer to hear them anyway. It is then labelled "Converted".
+- **Shared outputs** go through PipeWire or PulseAudio, for Bluetooth or mixing with other sounds.
+  The mixer may resample.
+- **Volume** is off by default. If the sound card has its own hardware control, you can turn it on
+  per output. The digital audio is not touched.
+- **Yamaha receiver:** see below for turning the volume of the receiver itself up and down.
+- While a direct output is playing, other programs cannot use that sound card. It is handed
+  back a few seconds after playback stops, or about 15 seconds after you pause.
+
+### Yamaha receiver volume
+
+Clanker's Liner Notes can control the volume and mute of a Yamaha AV receiver over the network. It uses the
+XML protocol of models from before MusicCast, such as the RX-A840, and controls the main zone.
+
+1. On the receiver, turn on **Network Standby** if you want it reachable after it has been switched
+   off, and have it connected to the same network as the server.
+2. Turn the receiver on and open Clanker's Liner Notes. It finds the receiver on the server's network by itself, and
+   finds it again if its address changes. You can also enter the address in **Settings → Receiver volume**.
+   If you remove the receiver there, Clanker's Liner Notes stops looking until you press **Find receiver**.
+
+With more than one receiver on the network, Clanker's Liner Notes does not guess; pick one in Settings.
+
+Each press is 1 dB; hold to keep going. Clanker's Liner Notes stops at the "Loudest level" (-20 dB unless you change
+it). The buttons are in the player bar, and on phones in the full-screen player. Changes made with the
+receiver's knob or remote show up within a few seconds.
+
+To try it without a receiver, run `uv run python tests/fake_yamaha.py 8840` and connect to `127.0.0.1:8840`.
+
+## Now-playing screen
+
+`http://<server>:4680/display` fills a screen with the cover, song, progress and the next 12 songs. It
+only shows; it cannot control anything. Open it in any browser, or, on a server without a desktop, put it
+on a connected monitor:
+
+    sudo packaging/install-display.sh
+
+It starts with the computer. Ctrl+Alt+F1 shows the text console and Ctrl+Alt+F7 the screen. Add
+`--uninstall` to remove it. Sound does not go through it, so playback is not affected.
+
+Choose what moves behind it under **Settings → Other devices**: a turntable whose arm follows the song
+(still or spinning), the song's own spectrum, or nothing. The still one needs the least from the graphics chip. The spectrum is worked out from the file by a separate, low-priority
+process and never touches the audio that is playing.
+
+## Library
+
+FLAC, WAV, AIFF, Monkey's Audio (`.ape`), MP3 and DSD (`.dsf` and uncompressed `.dff`). Files are only ever read, never
+changed. Settings lists any music files that cannot be read.
+
+- **One file per album:** a FLAC, WAV, AIFF or `.ape` with a `.cue` sheet appears as separate songs and plays
+  without gaps. If the folder also holds the songs as separate files, only those are shown.
+- **SACD images (`.iso`)** are read directly, with the disc's own titles. Compressed (DST) discs
+  are decoded to their exact original bits by `liner/dst.c`, which the installer compiles.
+
+- Metadata comes from tags, then RIFF/AIFF text chunks, then `Artist/Album/01 - Title` naming.
+- `CD 1`/`CD 2` subfolders become one album. Compilations are recognised without an album artist tag.
+- Covers come from image files in the folder, embedded art, then the Cover Art Archive.
+- Folders are rechecked every 30 minutes, or with "Scan now". Moved files keep their playlists.
+  An unmounted disk does not empty the library.
+
+**Songs** and **Albums** can be filtered by format, quality, length, genre and year, and sorted by any column.
+Play and Shuffle there use everything that matches, up to 1,000 songs.
+
+**Online information** comes from MusicBrainz (credits, band members, songwriters, release dates)
+and Wikipedia (biographies, album articles). Only artist names, album titles and public IDs are sent.
+MusicBrainz allows one request a second, so a large library takes hours the first time; whatever is
+playing goes first. You can turn this off in Settings.
+
+**Connections** links the playing song to the rest of your library: other recordings of it, bands
+that share members, and guest players or producers. Accuracy depends on MusicBrainz. Matches made on
+title alone are marked as such.
+
+### Albums without proper names
+
+Files called `Track01.flac` with no tags are identified by the shape of the album:
+how many tracks there are and how long each one is. A CD rip also gives the disc's
+table of contents, which MusicBrainz can look up. A cue sheet and the folder name
+help to choose between candidates. If two different albums fit equally well, Clanker's Liner Notes
+leaves the album alone.
+
+Names from your tags are kept. To correct an album yourself, open it and choose
+**⋯ → Identify album**. That changes what Clanker's Liner Notes shows, never the files.
+
+## Security
+
+There is no login: anyone on your network can control playback, edit playlists, add or remove
+music folders, and see folder names on the server. Do not expose the port to the internet; use
+a VPN such as WireGuard or Tailscale. Requests from other websites are blocked, and only
+local-looking host names are accepted. To use another name through a reverse proxy, add it to the
+`allowed_hosts` setting:
+
+```
+sqlite3 ~/.local/share/liner/liner.db "INSERT OR REPLACE INTO settings VALUES ('allowed_hosts','[\"music.example.com\"]')"
+```
+
+## Development
+
+```
+uv run pytest
+```
+
+`tests/test_engine.py` records what is sent to ALSA and compares it with the source, sample by sample.
+
+| Path | What it does |
+| --- | --- |
+| `liner/engine.py`, `alsa.py`, `reserve.py` | Playback, in its own process |
+| `liner/player.py` | Shared queue and transport |
+| `liner/scanner.py`, `tags.py`, `art.py` | Indexing |
+| `liner/enrich.py`, `connections.py` | Online information and connections |
+| `liner/server.py`, `library.py`, `db.py` | HTTP and WebSocket API, queries, storage |
+| `liner/web/` | Web app, no build step |
+| `desktop/`, `packaging/` | Desktop client, `.deb`, service installer |
+
+The interface font is Schibsted Grotesk, under the SIL Open Font License (`liner/web/fonts/OFL.txt`).

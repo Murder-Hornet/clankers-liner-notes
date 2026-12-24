@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Clanker's Liner Notes</title>
+<meta name="description" content="Your music, playing on your own server.">
+<meta name="theme-color" content="#10171b" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f2f5f4" media="(prefers-color-scheme: light)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/js/app.js"></script>
+</head>
+<body>
+<div id="shell">
+  <nav id="nav" aria-label="Main"></nav>
+  <main id="main" tabindex="-1"></main>
+  <aside id="panel" hidden aria-label="Queue and connections"></aside>
+  <footer id="bar" aria-label="Player"></footer>
+  <nav id="tabs" aria-label="Main"></nav>
+</div>
+<section id="sheet" hidden aria-label="Now playing"></section>
+<div id="card" role="dialog" aria-label="Connection" hidden></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+<noscript>Clanker's Liner Notes needs JavaScript.</noscript>
+</body>
+</html>

@@ -1,0 +1,645 @@
+"""Background enrichment from MusicBrainz, Wikipedia and the Cover Art Archive.
+
+Works through the library slowly (MusicBrainz allows one request a second),
+putting whatever is playing at the front of the queue. Only artist names, album
+titles and public identifiers are ever sent. Tags read from your files always
+win; online data fills gaps and adds credits, biographies and links.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import logging
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from pathlib import Path
+
+from . import __version__
+from .art import ArtStore
+from .db import Database, norm, norm_artist, norm_song
+from .identify import (
+    Clues, Match, alike, choose, disc_id, folder_clues, offsets, placeholder, read_cue, toc_query, weigh)
+
+log = logging.getLogger("liner.enrich")
+UA = f"Liner/{__version__} (self-hosted music player)"
+MB = "https://musicbrainz.org/ws/2/"
+VARIOUS_MBID = "89ad4ac3-39f7-470e-963a-56509c546377"
+DAY = 86400
+RETRY = {"error": DAY, "nomatch": 30 * DAY}
+MIN_COVER = 500
+
+
+class Offline(Exception):
+    pass
+
+
+class Web:
+    """HTTP with per-host pacing and retry on overload."""
+
+    PACE = {"musicbrainz.org": 1.1}
+
+    def __init__(self, stop: threading.Event):
+        self._next: dict[str, float] = {}
+        self._lock = threading.Lock()
+        self.stop = stop
+
+    def get(self, url: str, binary=False):
+        host = urllib.parse.urlsplit(url).hostname
+        for attempt in range(8):
+            with self._lock:  # reserve a slot, so threads share one pace
+                now = time.monotonic()
+                slot = max(now, self._next.get(host, 0))
+                self._next[host] = slot + self.PACE.get(host, 0.25)
+            if slot > now and self.stop.wait(slot - now):
+                raise Offline
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    data = r.read(40_000_000)
+                return data if binary else json.loads(data)
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 404, 410):
+                    return None
+                if e.code not in (429, 500, 502, 503, 504):
+                    raise
+                log.debug("%s from %s, retrying", e.code, host)
+                with self._lock:
+                    self._next[host] = max(self._next[host],
+                                           time.monotonic() + min(15, 2 * 1.5 ** attempt))
+        raise Offline(f"{host} is busy")
+
+    def mb(self, path: str, **params):
+        params["fmt"] = "json"
+        return self.get(MB + path + "?" + urllib.parse.urlencode(params))
+
+
+def similar(a: str, b: str) -> float:
+    return 1.0 if a == b else difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def _quote(s: str) -> str:
+    return '"' + re.sub(r'([\\"])', r"\\\1", s) + '"'
+
+
+def _credit_names(credit: list[dict]) -> list[str]:
+    return [norm_artist(x) for c in credit for x in (c["name"], c["artist"]["name"])]
+
+
+class Enricher:
+    def __init__(self, db: Database, art: ArtStore, notify=lambda **k: None,
+                 reindex=lambda: None):
+        self.db, self.art, self.notify, self.reindex = db, art, notify, reindex
+        self._urgent: deque = deque()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self.web = Web(self._stop)
+        self._thread = None
+        self._offline_until = 0.0
+
+    def start(self):
+        self._thread = threading.Thread(target=self._loop, name="enrich", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+
+    def wake(self):
+        self._offline_until = 0
+        self._wake.set()
+
+    def now_playing(self, track_id: int):
+        """Jump the queue for everything the connections panel needs."""
+        t = self.db.one("SELECT t.album_id, t.artist_id, al.artist_id AS owner FROM tracks t "
+                        "JOIN albums al ON al.id=t.album_id WHERE t.id=?", track_id)
+        if not t:
+            return
+        jobs = [("album", t["album_id"]), ("artist", t["owner"])]
+        if t["artist_id"] != t["owner"]:
+            jobs.append(("artist", t["artist_id"]))
+        jobs += [("versions", track_id), ("bands", t["artist_id"])]
+        self._urgent = deque(jobs)
+        self._wake.set()
+
+    def progress(self) -> dict:
+        def count(table):
+            return self.db.one(f"SELECT count(*) AS total, count(enrich_state) AS done FROM {table}")
+        a, b = count("albums"), count("artists")
+        return {"done": a["done"] + b["done"], "total": a["total"] + b["total"]}
+
+    def refresh(self, kind: str, ref: int):
+        table = {"album": "albums", "artist": "artists"}[kind]
+        with self.db.write() as c:
+            c.execute(f"UPDATE {table} SET enrich_state=NULL WHERE id=?", (ref,))
+        self._urgent.append((kind, ref))
+        self.wake()
+
+    # -- queue -------------------------------------------------------------
+
+    def _loop(self):
+        while not self._stop.is_set():
+            job = None
+            if self.db.get("online", True) and time.monotonic() >= self._offline_until:
+                job = self._next_job()
+            if not job:
+                self._wake.wait(60)
+                self._wake.clear()
+                continue
+            kind, ref = job
+            try:
+                getattr(self, f"_do_{kind}")(ref)
+            except (Offline, OSError) as e:  # URLError and timeouts are OSErrors
+                if self._stop.is_set():
+                    return
+                log.info("enrichment paused: %s", e)
+                self._offline_until = time.monotonic() + 90
+            except Exception:
+                log.exception("enriching %s %s", kind, ref)
+                self._mark(kind, ref, "error")
+
+    def _mark(self, kind, ref, state):
+        with self.db.write() as c:
+            if kind in ("album", "artist"):
+                c.execute(f"UPDATE {kind}s SET enrich_state=?, enriched_at=? WHERE id=?",
+                          (state, time.time(), ref))
+            elif kind == "person":
+                c.execute("INSERT OR REPLACE INTO people VALUES (?,?,?)", (ref, None, time.time()))
+        if kind in ("album", "artist"):
+            self.notify(enriched={"kind": kind, "id": ref})
+
+    def _due(self, table, ref=None):
+        now = time.time()
+        sql = (f"SELECT id FROM {table} WHERE (enrich_state IS NULL"
+               f" OR (enrich_state='error' AND enriched_at<{now - RETRY['error']})"
+               f" OR (enrich_state='nomatch' AND enriched_at<{now - RETRY['nomatch']}))")
+        if ref is not None:
+            return self.db.value(sql + " AND id=?", ref)
+        return self.db.value(sql + " ORDER BY id LIMIT 1")
+
+    def _next_job(self):
+        while self._urgent:
+            try:
+                kind, ref = self._urgent.popleft()
+            except IndexError:
+                break
+            if kind in ("versions", "bands") or self._due(kind + "s", ref):
+                return kind, ref
+        for kind in ("album", "artist"):
+            if ref := self._due(kind + "s"):
+                return kind, ref
+        person = self.db.value(
+            "SELECT m.person_mbid FROM members m JOIN artists a ON a.mbid=m.band_mbid "
+            "WHERE m.person_mbid NOT IN (SELECT mbid FROM people) LIMIT 1")
+        return ("person", person) if person else None
+
+    # -- albums ------------------------------------------------------------
+
+    def _do_album(self, album_id: int):
+        al = self.db.one("SELECT al.*, ar.name AS artist FROM albums al JOIN artists ar "
+                         "ON ar.id=al.artist_id WHERE al.id=?", album_id)
+        if not al:
+            return
+        tracks = self._tracks(album_id)
+        if not tracks or al["title"] == "Loose tracks":
+            return self._mark("album", album_id, "nomatch")
+        how, release_id = al["identified"], al["mb_release"]
+        if not release_id:
+            how, release_id = self._identify(al, tracks)
+        rel = release_id and self.web.mb(
+            f"release/{release_id}",
+            inc="recordings+artist-credits+labels+release-groups+artist-rels+recording-level-rels"
+                "+work-rels+work-level-rels+genres")
+        if not rel:
+            return self._mark("album", album_id, "nomatch")
+        group = rel["release-group"]
+        various = al["artist"] == "Various Artists"
+        renamed = self._apply_names(al, rel, tracks, how == "manual")
+        fields = {"identified": how or "tags",
+                  "mb_release": rel["id"], "mb_group": group["id"],
+                  "original_date": al["original_date"] or group.get("first-release-date") or None,
+                  "date": al["date"] or rel.get("date") or None,
+                  "kind": ", ".join(filter(None, [group.get("primary-type"),
+                                                  *group.get("secondary-types", [])])) or None}
+        if not al["label"]:
+            fields["label"] = next((x["label"]["name"] for x in rel.get("label-info", [])
+                                    if x.get("label")), None)
+        if not al["genre"]:
+            genres = sorted(group.get("genres", []), key=lambda g: -g["count"])
+            fields["genre"] = ", ".join(g["name"].title() for g in genres[:3]) or None
+        with self.db.write() as c:
+            c.execute(f"UPDATE albums SET {','.join(k + '=?' for k in fields)} WHERE id=?",
+                      (*fields.values(), album_id))
+            credit = rel.get("artist-credit", [])
+            if credit and not various and credit[0]["artist"]["id"] != VARIOUS_MBID:
+                owner = c.execute("SELECT artist_id FROM albums WHERE id=?", (album_id,)).fetchone()[0]
+                self._link_artist(c, owner, credit[0])
+            self._save_tracks(c, rel, tracks, how == "manual")
+        if renamed:
+            self.reindex()
+
+        if not al["cover"] or self.art.side(al["cover"]) < MIN_COVER:
+            self._fetch_cover(al, rel["id"], group["id"])
+        full = self.web.mb(f"release-group/{group['id']}", inc="url-rels")
+        page = full and self._wikipedia(full.get("relations", []))
+        if page:
+            with self.db.write() as c:
+                c.execute("UPDATE albums SET about=?, about_url=? WHERE id=?",
+                          (page["text"], page["url"], album_id))
+        self._mark("album", album_id, "done")
+
+    def _tracks(self, album_id: int) -> list[dict]:
+        return self.db.all("SELECT id, path, title, norm, disc, track, duration, artist, artist_id, "
+                           "album_tag, guessed FROM tracks WHERE album_id=? AND missing=0 "
+                           "ORDER BY coalesce(disc,1), coalesce(track,9999), path", album_id)
+
+    @staticmethod
+    def _discs(tracks: list[dict]) -> list[list[float]]:
+        discs: dict[int, list[float]] = {}
+        for t in tracks:
+            discs.setdefault(t["disc"] or 1, []).append(t["duration"] or 0)
+        return list(discs.values())
+
+    def _clues(self, al: dict, tracks: list[dict]) -> Clues:
+        titles, artists = folder_clues(Path(al["dir"]))
+        cue = read_cue(Path(tracks[0]["path"]).parent)
+        tagged = not all(t["guessed"] & 4 for t in tracks)
+        if tagged:
+            titles = [al["title"]]  # do not let a folder name argue with real tags
+        titles += [cue["album"]] if cue.get("album") else []
+        artists = [al["artist"], *artists, *([cue["artist"]] if cue.get("artist") else [])]
+        return Clues([t for t in dict.fromkeys(titles) if not placeholder(t)],
+                     [a for a in dict.fromkeys(artists) if not placeholder(a)], tagged)
+
+    def _by_lengths(self, discs: list[list[float]], clues: Clues) -> list[Match]:
+        """Ask MusicBrainz which releases have this many tracks of these lengths."""
+        disc = max(discs, key=len)
+        if not 3 <= len(disc) <= 99 or not all(disc):
+            return []
+        toc = offsets(disc)
+        found = self.web.mb(f"discid/{disc_id(toc)}", toc=toc_query(toc),
+                            inc="artist-credits+recordings+release-groups",
+                            **{"media-format": "all", "cdstubs": "no"}) or {}
+        exact = found.get("id") == disc_id(toc)
+        return [m for r in found.get("releases", []) if (m := weigh(r, discs, clues, exact))]
+
+    def _identify(self, al: dict, tracks: list[dict]) -> tuple[str | None, str | None]:
+        clues, discs = self._clues(al, tracks), self._discs(tracks)
+        best = choose(self._by_lengths(discs, clues), clues)
+        if best:
+            log.info("%s: matched %s by %s by track lengths (%.1f s apart on average)",
+                     al["title"], best.title, best.artist, best.error)
+            return ("disc" if best.exact else "lengths"), best.release
+        if release := self._find_release(al, tracks):
+            return "name", release
+        best = choose(self._by_words(clues, discs, limit=4), clues)
+        return ("lengths", best.release) if best else (None, None)
+
+    def _by_words(self, clues: Clues, discs, text: str | None = None, limit=6) -> list[Match]:
+        """Loose word search; every hit is then compared by track lengths."""
+        n = sum(map(len, discs))
+        if text:
+            queries = [text]
+        else:
+            queries = [f"release:({w}) AND tracks:{n}" for t in clues.titles[:2] if (w := norm(t))]
+        ids: list[str] = []
+        for q in queries:
+            for r in (self.web.mb("release", query=q, limit=25) or {}).get("releases", []):
+                if r["id"] not in ids and (text or r.get("track-count") == n):
+                    ids.append(r["id"])
+        if text:  # prefer the right number of tracks, but show what was asked for
+            ids = ids[:limit]
+        out = []
+        for i in ids[:limit]:
+            rel = self.web.mb(f"release/{i}", inc="artist-credits+recordings+release-groups")
+            if rel and (m := weigh(rel, discs, clues)):
+                out.append(m)
+        return out
+
+    def candidates(self, album_id: int, text: str = "") -> dict:
+        """Possible releases for the Identify dialog, best first."""
+        al = self.db.one("SELECT al.*, ar.name AS artist FROM albums al JOIN artists ar "
+                         "ON ar.id=al.artist_id WHERE al.id=?", album_id)
+        tracks = al and self._tracks(album_id)
+        if not tracks:
+            raise ValueError("That album is no longer in the library.")
+        clues, discs = self._clues(al, tracks), self._discs(tracks)
+        try:
+            if words := norm(text):
+                found = self._by_words(clues, discs, words)
+            else:
+                found = self._by_lengths(discs, clues) or self._by_words(clues, discs)
+        except (Offline, OSError):
+            raise ValueError("MusicBrainz is not answering right now. Try again in a minute.")
+        found.sort(key=lambda m: m.rank, reverse=True)
+        return {"current": al["mb_release"], "tracks": len(tracks), "candidates": [
+            {"release": m.release, "title": m.title, "artist": m.artist, "date": m.date,
+             "format": m.format, "error": m.error, "exact": m.exact and (m.error or 9) < 1,
+             "sure": m.sure, "whole": m.whole} for m in found[:12]]}
+
+    def identify_as(self, album_id: int, release: str):
+        """The listener picked a release by hand; their choice is final."""
+        if not re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", release):
+            raise ValueError("That is not a MusicBrainz release.")
+        with self.db.write() as c:
+            c.execute("UPDATE albums SET mb_release=?, identified='manual', enrich_state=NULL, "
+                      "original_date=NULL, date=NULL, label=NULL, genre=NULL, about=NULL, about_url=NULL,"
+                      " cover=CASE WHEN cover_source='online' THEN NULL ELSE cover END WHERE id=?",
+                      (release, album_id))
+        self._urgent.appendleft(("album", album_id))
+        self.wake()
+
+    def _apply_names(self, al: dict, rel: dict, tracks: list[dict], everything: bool) -> bool:
+        """Replace names that were only guesses. Names from real tags are kept,
+        unless the listener identified the album by hand. Files are not touched."""
+        from .scanner import Scanner
+        credit = rel.get("artist-credit") or []
+        name = "".join(c["name"] + c.get("joinphrase", "") for c in credit)
+        theirs = self._pair(rel, tracks)
+        changed = False
+        with self.db.write() as c:
+            if everything or all(t["guessed"] & 4 for t in tracks):
+                c.execute("UPDATE albums SET title=?, norm=? WHERE id=?",
+                          (rel["title"], norm(rel["title"]), al["id"]))
+                changed = True
+            if credit and (everything or all(t["guessed"] & 2 for t in tracks)):
+                aid = Scanner._artist(c, name if len(credit) > 1 else credit[0]["name"],
+                                      credit[0]["artist"]["id"] if len(credit) == 1 else None)
+                c.execute("UPDATE albums SET artist_id=? WHERE id=?", (aid, al["id"]))
+                # A cue sheet's "rolling stones" gives way to the proper spelling,
+                # unless real tags elsewhere in the library use that name too.
+                if len(credit) == 1 and not c.execute(
+                        "SELECT 1 FROM tracks WHERE artist_id=? AND NOT guessed & 2", (aid,)).fetchone():
+                    c.execute("UPDATE artists SET name=? WHERE id=?", (credit[0]["name"], aid))
+                changed = True
+            for t in tracks:
+                hit = theirs.get(t["id"])
+                if not hit:
+                    continue
+                if everything or t["guessed"] & 1:
+                    t["title"], t["norm"] = hit["title"], norm_song(hit["title"])
+                    c.execute("UPDATE tracks SET title=?, norm=? WHERE id=?",
+                              (t["title"], t["norm"], t["id"]))
+                    changed = True
+                who = hit.get("artist-credit") or credit
+                if who and (everything or t["guessed"] & 2):
+                    t["artist_id"] = Scanner._artist(c, who[0]["name"], who[0]["artist"]["id"])
+                    c.execute("UPDATE tracks SET artist=?, artist_id=? WHERE id=?", (
+                        "".join(x["name"] + x.get("joinphrase", "") for x in who),
+                        t["artist_id"], t["id"]))
+                    changed = True
+        return changed
+
+    @staticmethod
+    def _pair(rel: dict, tracks: list[dict]) -> dict[int, dict]:
+        """Match tracks by place in the album, when the lengths agree that it lines up."""
+        discs: dict[int, list[dict]] = {}
+        for t in tracks:
+            discs.setdefault(t["disc"] or 1, []).append(t)
+        media = [m["tracks"] for m in rel.get("media", []) if m.get("tracks")]
+        mine = [t for d in discs.values() for t in d]
+        options = [[t for m in media for t in m]] + (media if len(discs) == 1 else [])
+        best = None
+        for theirs in options:
+            if len(theirs) != len(mine):
+                continue
+            gaps = [abs(b["length"] / 1000 - a["duration"]) for a, b in zip(mine, theirs)
+                    if b.get("length") and a["duration"]]
+            error = sum(gaps) / len(gaps) if gaps else 5
+            if error < 15 and (best is None or error < best[0]):
+                best = (error, theirs)
+        return {a["id"]: b for a, b in zip(mine, best[1])} if best else {}
+
+    def _find_release(self, al: dict, tracks: list[dict]) -> str | None:
+        various = al["artist"] == "Various Artists"
+        title = re.sub(r"\s*[(\[][^)\]]*(deluxe|remaster|edition|expanded|anniversary|disc|cd)"
+                       r"[^)\]]*[)\]]", "", al["title"], flags=re.I).strip() or al["title"]
+        q = f"release:{_quote(title)}"
+        if not various:
+            q += f" AND artist:{_quote(al['artist'])}"
+        found = (self.web.mb("release", query=q, limit=50) or {}).get("releases", [])
+        want, year = norm(title), (al["date"] or "")[:4]
+        best = None
+        for r in found:
+            t = similar(want, norm(re.sub(r"\s*\(.*?\)$", "", r["title"])))
+            if t < 0.86:
+                continue
+            names = _credit_names(r.get("artist-credit", []))
+            if not various and max((similar(norm_artist(al["artist"]), n) for n in names),
+                                   default=0) < 0.86:
+                continue
+            count = r.get("track-count", 0)
+            points = (t * 10 + (6 if count == len(tracks) else -min(4, abs(count - len(tracks))))
+                      + (2 if year and r.get("date", "").startswith(year) else 0)
+                      + (2 if r.get("status") == "Official" else 0))
+            if various and count != len(tracks):
+                continue  # a title alone is too weak to identify a compilation
+            if best is None or points > best[0]:
+                best = (points, r["id"])
+        return best[1] if best else None
+
+    @staticmethod
+    def _link_artist(c, artist_id: int, credit: dict):
+        a = c.execute("SELECT norm, mbid FROM artists WHERE id=?", (artist_id,)).fetchone()
+        if a and not a["mbid"] and max(similar(a["norm"], n) for n in _credit_names([credit])) > 0.86:
+            c.execute("UPDATE artists SET mbid=? WHERE id=?", (credit["artist"]["id"], artist_id))
+
+    def _save_tracks(self, c, rel: dict, tracks: list[dict], trust_order=False):
+        placed = self._pair(rel, tracks)
+        theirs = [(m["position"], t) for m in rel.get("media", []) for t in m.get("tracks", [])]
+        used = set()
+        shared = [r for r in rel.get("relations", []) if r["target-type"] == "artist"]
+        for mine in tracks:
+            def fit(x):
+                disc, t = x
+                s = similar(mine["norm"], norm_song(t["title"]))
+                here = disc == (mine["disc"] or 1) and t["position"] == mine["track"]
+                close = (not t.get("length") or not mine["duration"]
+                         or abs(t["length"] / 1000 - mine["duration"]) < 15)
+                return s + (0.3 if here else 0) + (0.1 if close else 0)
+            options = [x for x in theirs if x[1]["id"] not in used]
+            top = max(options, key=fit, default=None)
+            if not top or similar(mine["norm"], norm_song(top[1]["title"])) < 0.7:
+                # The titles disagree, but this place in the album has the same length.
+                hit = placed.get(mine["id"])
+                if not hit or hit["id"] in used or not (trust_order or abs(
+                        (hit.get("length") or 0) / 1000 - (mine["duration"] or 0)) < 4):
+                    continue
+                top = (0, hit)
+            used.add(top[1]["id"])
+            rec = top[1]["recording"]
+            work = cover = None
+            c.execute("DELETE FROM credits WHERE track_id=?", (mine["id"],))
+            for r in rec.get("relations", []) + shared:
+                if r["target-type"] == "work" and r["type"] == "performance":
+                    w = r["work"]
+                    work, cover = w["id"], int("cover" in r.get("attributes", []))
+                    writers = list(dict.fromkeys(
+                        x["artist"]["name"] for x in w.get("relations", [])
+                        if x["type"] in ("composer", "lyricist", "writer") and x.get("artist")))
+                    c.execute("INSERT INTO works (mbid,title,writers) VALUES (?,?,?) ON CONFLICT(mbid)"
+                              " DO UPDATE SET title=excluded.title, writers=excluded.writers",
+                              (w["id"], w["title"], json.dumps(writers)))
+                elif r["target-type"] == "artist":
+                    kind = {"instrument": "performer", "vocal": "performer", "performer": "performer",
+                            "producer": "producer", "mix": "engineer",
+                            "engineer": "engineer"}.get(r["type"])
+                    if kind and r["artist"]["id"] != VARIOUS_MBID:
+                        attrs = [a for a in r.get("attributes", [])
+                                 if a not in ("additional", "guest", "solo")]
+                        role = ", ".join(attrs) or {"vocal": "vocals"}.get(r["type"], r["type"])
+                        c.execute("INSERT OR IGNORE INTO credits VALUES (?,?,?,?,?)",
+                                  (mine["id"], r["artist"]["id"], r["artist"]["name"], role, kind))
+            c.execute("UPDATE tracks SET mb_recording=coalesce(mb_recording,?), work_id=?, is_cover=? "
+                      "WHERE id=?", (rec["id"], work, cover, mine["id"]))
+            if top[1].get("artist-credit"):
+                self._link_artist(c, mine["artist_id"], top[1]["artist-credit"][0])
+
+    def _fetch_cover(self, al: dict, release: str, group: str):
+        for path in (f"release/{release}", f"release-group/{group}"):
+            data = self.web.get(f"https://coverartarchive.org/{path}/front-1200", binary=True)
+            got = data and self.art.add(data)
+            if got and got[1] > (self.art.side(al["cover"]) if al["cover"] else 0):
+                with self.db.write() as c:
+                    c.execute("UPDATE albums SET cover=?, color=?, cover_source='online' WHERE id=?",
+                              (got[0], got[2], al["id"]))
+                return
+
+    # -- artists -----------------------------------------------------------
+
+    def _do_artist(self, artist_id: int):
+        ar = self.db.one("SELECT * FROM artists WHERE id=?", artist_id)
+        if not ar:
+            return
+        if ar["norm"] in ("various artists", "unknown artist"):
+            return self._mark("artist", artist_id, "nomatch")
+        mbid = ar["mbid"] or self._find_artist(ar)
+        data = mbid and self.web.mb(f"artist/{mbid}", inc="artist-rels+url-rels+genres")
+        if not data:
+            return self._mark("artist", artist_id, "nomatch")
+        self._save_members(data)
+        span = data.get("life-span") or {}
+        genres = sorted(data.get("genres", []), key=lambda g: -g["count"])[:4]
+        fields = {"mbid": data["id"], "kind": data.get("type"), "begin": span.get("begin"),
+                  "end": span.get("end"), "area": (data.get("area") or {}).get("name"),
+                  "genres": ", ".join(g["name"] for g in genres) or None}
+        page = self._wikipedia(data.get("relations", []))
+        if page:
+            fields.update(bio=page["text"], bio_url=page["url"])
+            if page["image"]:
+                raw = self.web.get(page["image"], binary=True)
+                got = raw and self.art.add(raw)
+                if got:
+                    fields.update(image=got[0], image_credit=page["url"])
+        with self.db.write() as c:
+            c.execute(f"UPDATE artists SET {','.join(k + '=?' for k in fields)} WHERE id=?",
+                      (*fields.values(), artist_id))
+        self._mark("artist", artist_id, "done")
+
+    def _find_artist(self, ar: dict) -> str | None:
+        found = (self.web.mb("artist", query=f"artist:{_quote(ar['name'])}", limit=5) or {}
+                 ).get("artists", [])
+        same = [a for a in found if norm_artist(a["name"]) == ar["norm"]]
+        # Several artists share this name and nothing tells them apart: do not guess.
+        if not same or (len(same) > 1 and same[0]["score"] - same[1]["score"] < 10):
+            return None
+        return same[0]["id"]
+
+    def _save_members(self, data: dict):
+        rows: dict[tuple, dict] = {}
+        for r in data.get("relations", []):
+            if r["type"] != "member of band" or not r.get("artist"):
+                continue
+            here, there = (data["id"], data["name"]), (r["artist"]["id"], r["artist"]["name"])
+            band, person = (here, there) if r["direction"] == "backward" else (there, here)
+            m = rows.setdefault((band[0], person[0]), {
+                "band": band, "person": person, "roles": [], "begin": [], "end": []})
+            m["roles"] += [a for a in r.get("attributes", [])
+                           if a not in ("original", "additional", "minor", "eponymous")]
+            m["begin"].append(r.get("begin") or "")
+            m["end"].append(r.get("end") or ("" if r.get("ended") else "9999"))
+        with self.db.write() as c:
+            for m in rows.values():
+                end = max(m["end"])
+                c.execute("INSERT OR REPLACE INTO members VALUES (?,?,?,?,?,?,?)",
+                          (*m["band"], *m["person"], ", ".join(dict.fromkeys(m["roles"])),
+                           min(m["begin"]) or None, None if end in ("", "9999") else end))
+            if data.get("type") == "Person":
+                c.execute("INSERT OR REPLACE INTO people VALUES (?,?,?)",
+                          (data["id"], data["name"], time.time()))
+
+    def _do_person(self, mbid: str):
+        """Find a band member's other bands."""
+        data = self.web.mb(f"artist/{mbid}", inc="artist-rels")
+        if data:
+            self._save_members(data)
+        with self.db.write() as c:
+            c.execute("INSERT OR REPLACE INTO people VALUES (?,?,?)",
+                      (mbid, data and data["name"], time.time()))
+
+    def _do_bands(self, artist_id: int):
+        people = self.db.all(
+            "SELECT DISTINCT m.person_mbid AS p FROM members m JOIN artists a ON a.mbid=m.band_mbid "
+            "WHERE a.id=? AND m.person_mbid NOT IN (SELECT mbid FROM people)", artist_id)
+        for i, r in enumerate(people):
+            if self._stop.is_set() or self._urgent:
+                return  # something newer is playing
+            self._do_person(r["p"])
+            if i % 4 == 3 or i == len(people) - 1:
+                self.notify(enriched={"kind": "artist", "id": artist_id})
+
+    # -- songs -------------------------------------------------------------
+
+    def _do_versions(self, track_id: int):
+        w = self.db.one("SELECT w.* FROM works w JOIN tracks t ON t.work_id=w.mbid WHERE t.id=?",
+                        track_id)
+        if not w or w["fetched_at"]:
+            return
+        data = self.web.mb("recording", work=w["mbid"], inc="artist-credits", limit=100) or {}
+        out: dict[str, dict] = {}
+        for r in data.get("recordings", []):
+            credit = r.get("artist-credit") or []
+            if not credit:
+                continue
+            name = "".join(x["name"] + x.get("joinphrase", "") for x in credit)
+            year = (r.get("first-release-date") or "")[:4]
+            v = out.setdefault(credit[0]["artist"]["id"], {
+                "mbid": credit[0]["artist"]["id"], "artist": name, "year": year})
+            if year and (not v["year"] or year < v["year"]):
+                v["year"] = year
+        versions = sorted(out.values(), key=lambda v: v["year"] or "9999")
+        with self.db.write() as c:
+            c.execute("UPDATE works SET versions=?, fetched_at=? WHERE mbid=?",
+                      (json.dumps(versions), time.time(), w["mbid"]))
+        self.notify(enriched={"kind": "track", "id": track_id})
+
+    # -- Wikipedia ---------------------------------------------------------
+
+    def _wikipedia(self, relations: list[dict]) -> dict | None:
+        url = {r["type"]: r["url"]["resource"] for r in relations if r.get("url")}
+        title = None
+        if "wikidata" in url:
+            q = url["wikidata"].rsplit("/", 1)[-1]
+            data = self.web.get("https://www.wikidata.org/w/api.php?" + urllib.parse.urlencode({
+                "action": "wbgetentities", "ids": q, "props": "sitelinks",
+                "sitefilter": "enwiki", "format": "json"}))
+            entity = (data or {}).get("entities", {}).get(q, {})
+            title = (entity.get("sitelinks") or {}).get("enwiki", {}).get("title")
+        elif "en.wikipedia.org/wiki/" in url.get("wikipedia", ""):
+            title = urllib.parse.unquote(url["wikipedia"].rsplit("/wiki/", 1)[1])
+        if not title:
+            return None
+        data = self.web.get("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
+            "action": "query", "prop": "extracts|pageimages|info", "exintro": 1, "explaintext": 1,
+            "piprop": "thumbnail", "pithumbsize": 960, "inprop": "url", "redirects": 1,
+            "titles": title, "format": "json", "formatversion": 2}))
+        page = ((data or {}).get("query", {}).get("pages") or [{}])[0]
+        if not page.get("extract"):
+            return None
+        return {"text": page["extract"].strip(), "url": page["fullurl"],
+                "image": (page.get("thumbnail") or {}).get("source")}

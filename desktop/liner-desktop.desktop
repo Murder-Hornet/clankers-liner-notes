@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Clanker's Liner Notes
+GenericName=Music Player
+Comment=Control your Clanker's Liner Notes music server
+Exec=liner-desktop
+Icon=liner-desktop
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;jukebox;album;
+StartupWMClass=liner-desktop
