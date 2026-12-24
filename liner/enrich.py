@@ -102,6 +102,7 @@ class Enricher:
         self.web = Web(self._stop)
         self._thread = None
         self._offline_until = 0.0
+        self._known: dict = {}  # what links in album articles turned out to be
 
     def start(self):
         self._thread = threading.Thread(target=self._loop, name="enrich", daemon=True)
@@ -301,7 +302,7 @@ class Enricher:
             with self.db.write() as c:
                 c.execute("UPDATE albums SET about=?, about_url=? WHERE id=?",
                           (page["text"], page["url"], album_id))
-            found, extra, story = self._article(title)
+            found, extra, story = self._article(page)
             with self.db.write() as c:
                 c.execute("UPDATE albums SET recorded=?, story=? WHERE id=?",
                           (found.get("recorded"), json.dumps(story) if story else None, album_id))
@@ -309,23 +310,20 @@ class Enricher:
             credits.save(c, album_id, extra)
         self._mark("album", album_id, "done")
 
-    def _article(self, title: str) -> tuple[dict, list[dict], list[dict]]:
+    def _article(self, page: dict) -> tuple[dict, list[dict], list[dict]]:
         """Recording dates, people, studios and the story, from an album's Wikipedia article."""
-        def ask(**q):
-            return self.web.get("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode(
-                {**q, "redirects": 1, "format": "json", "formatversion": 2})) or {}
-        raw = ask(action="parse", page=title, prop="wikitext").get("parse", {}).get("wikitext")
         try:
-            found = credits.parse(raw or "")
+            found = credits.parse(page["wikitext"])
             if not found["album"]:
                 return {}, [], []
             links = [p for _, p, _, _ in found["people"] if p] + [p for s in found["studios"] for p, _ in s["links"]]
-            extra = credits.settle(found, credits.identities(self.web, links))
+            if len(self._known) > 20000:
+                self._known.clear()
+            extra = credits.settle(found, credits.identities(self.web, links, self._known))
         except (KeyError, IndexError, ValueError, TypeError, AttributeError):
-            log.exception("reading the article %s", title)
+            log.exception("reading the article %s", page["url"])
             return {}, [], []
-        text = (ask(action="query", prop="extracts", explaintext=1, titles=title).get("query", {}).get("pages") or [{}])[0]
-        return found, extra, credits.stories(text.get("extract") or "")
+        return found, extra, credits.stories(page["whole"])
 
     def _tracks(self, album_id: int) -> list[dict]:
         return self.db.all("SELECT id, path, title, norm, disc, track, duration, artist, artist_id, "
@@ -713,11 +711,15 @@ class Enricher:
 
     def _page(self, title: str) -> dict | None:
         data = self.web.get("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
-            "action": "query", "prop": "extracts|pageimages|info", "exintro": 1, "explaintext": 1,
+            "action": "query", "prop": "extracts|pageimages|info|revisions", "explaintext": 1,
+            "rvprop": "content", "rvslots": "main",
             "piprop": "thumbnail", "pithumbsize": 960, "inprop": "url", "redirects": 1,
             "titles": title, "format": "json", "formatversion": 2}))
         page = ((data or {}).get("query", {}).get("pages") or [{}])[0]
         if not page.get("extract"):
             return None
-        return {"text": page["extract"].strip(), "url": page["fullurl"],
+        # The whole article comes in one request; the part before the first heading introduces it.
+        whole = page["extract"]
+        raw = (page.get("revisions") or [{}])[0].get("slots", {}).get("main", {}).get("content") or ""
+        return {"text": whole.partition("\n== ")[0].strip(), "url": page["fullurl"], "whole": whole, "wikitext": raw,
                 "image": (page.get("thumbnail") or {}).get("source")}

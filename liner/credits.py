@@ -254,38 +254,55 @@ def stories(extract: str) -> list[dict]:
 
 # -- identities ------------------------------------------------------------------
 
-def identities(web, titles: list[str]) -> dict[str, dict]:
-    """Which person or place each linked article is about."""
-    titles, out = list(dict.fromkeys(titles)), {}
-    for i in range(0, len(titles), 50):
-        got = (web.get("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
-            "action": "query", "prop": "pageprops", "ppprop": "wikibase_item", "redirects": 1, "format": "json",
-            "formatversion": 2, "titles": "|".join(titles[i:i + 50])})) or {}).get("query", {})
-        to = {x["from"]: x["to"] for k in ("normalized", "redirects") for x in got.get(k, [])}
-        page = {p["title"]: p.get("pageprops", {}).get("wikibase_item") for p in got.get("pages", [])}
-        ids = [q for q in page.values() if q]
-        ents = (web.get("https://www.wikidata.org/w/api.php?" + urllib.parse.urlencode({
-            "action": "wbgetentities", "ids": "|".join(ids), "props": "claims|descriptions", "languages": "en",
-            "format": "json"})) or {}).get("entities", {}) if ids else {}
-        for t in titles[i:i + 50]:
-            end = t
-            for _ in range(3):
-                end = to.get(end, end)
-            e = ents.get(page.get(end) or "")
-            if not e:
-                continue
+def _identity(page: str, e: dict) -> dict:
+    def claim(p):
+        return [v for c in e.get("claims", {}).get(p, []) if (v := c["mainsnak"].get("datavalue", {}).get("value"))]
+    note = e.get("descriptions", {}).get("en", {}).get("value", "")
+    artist, place = claim("P434"), claim("P1004")  # their MusicBrainz identifiers
+    return {
+        "page": page, "note": note, "artist": artist[0] if artist else None, "place": place[0] if place else None,
+        "person": bool(artist) or any(x.get("id") == "Q5" for x in claim("P31")),
+        "studio": bool(place) or bool(PLACE.search(note) and not claim("P982") and not TOWN.search(note) and not artist)}
 
-            def claim(p):
-                return [v for c in e.get("claims", {}).get(p, [])
-                        if (v := c["mainsnak"].get("datavalue", {}).get("value"))]
-            note = e.get("descriptions", {}).get("en", {}).get("value", "")
-            place = claim("P1004")
-            out[t] = {
-                "page": end, "note": note, "artist": (claim("P434") or [None])[0], "place": (place or [None])[0],
-                "person": bool(claim("P434")) or any(x.get("id") == "Q5" for x in claim("P31")),
-                "studio": bool(place) or bool(PLACE.search(note) and not claim("P982") and not TOWN.search(note)
-                                              and not claim("P434"))}
-    return out
+
+def identities(web, titles: list[str], cache: dict | None = None) -> dict[str, dict]:
+    """Which person or place each linked article is about. Wikipedia allows few requests a
+    minute, so ask Wikidata first, and Wikipedia only about links that go through a redirect."""
+    cache = {} if cache is None else cache
+    titles = list(dict.fromkeys(titles))
+
+    def entities(**by):
+        got = web.get("https://www.wikidata.org/w/api.php?" + urllib.parse.urlencode({
+            "action": "wbgetentities", "props": "claims|descriptions|sitelinks", "sitefilter": "enwiki",
+            "languages": "en", "format": "json", **by})) or {}
+        return {link: _identity(link, e) for e in got.get("entities", {}).values()
+                if (link := e.get("sitelinks", {}).get("enwiki", {}).get("title"))}
+    new = [t for t in titles if t not in cache]
+    for i in range(0, len(new), 50):
+        part = new[i:i + 50]
+        found = entities(sites="enwiki", titles="|".join(part))
+        left = [t for t in part if t not in found]
+        if left:
+            got = (web.get("https://en.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
+                "action": "query", "prop": "pageprops", "ppprop": "wikibase_item", "redirects": 1, "format": "json",
+                "formatversion": 2, "titles": "|".join(left)})) or {}).get("query", {})
+            to = {x["from"]: x["to"] for k in ("normalized", "redirects") for x in got.get(k, [])}
+            ends = {}
+            for t in left:
+                end = t
+                for _ in range(3):
+                    end = to.get(end, end)
+                ends[t] = end
+            exists = {p["title"] for p in got.get("pages", []) if p.get("pageprops", {}).get("wikibase_item")}
+            ask = [t for t in dict.fromkeys(ends.values()) if t in exists and t not in found and t not in cache]
+            if ask:
+                found |= entities(sites="enwiki", titles="|".join(ask))
+            for t, end in ends.items():
+                if hit := found.get(end) or cache.get(end):
+                    found[t] = hit
+        for t in part:
+            cache[t] = found.get(t)
+    return {t: cache[t] for t in titles if cache.get(t)}
 
 
 def settle(found: dict, known: dict[str, dict]) -> list[dict]:

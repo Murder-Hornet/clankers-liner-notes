@@ -182,3 +182,23 @@ def test_one_studio_under_two_spellings(db):
         credits.save(c, 1, [place])
     assert [(x["person"], x["others"]) for x in crew(db, 1)] == [("A&R Recording Studio", 1)]
     assert db.value("SELECT count(*) FROM who") == 1
+
+
+def test_links_are_identified_with_few_requests():
+    asked = []
+
+    class Web:
+        def get(self, url, binary=False):
+            asked.append(url)
+            if "wikidata" in url:
+                ent = lambda t, **c: {"sitelinks": {"enwiki": {"title": t}}, "descriptions": {}, "claims": c}
+                claim = [{"mainsnak": {"datavalue": {"value": "m-x"}}}]
+                every = {"Real Name": ent("Real Name", P434=claim), "Direct": ent("Direct", P434=claim)}
+                return {"entities": {t: e for t, e in every.items() if t.replace(" ", "+") in url}}
+            return {"query": {"redirects": [{"from": "Nickname", "to": "Real Name"}],
+                              "pages": [{"title": "Real Name", "pageprops": {"wikibase_item": "Q1"}}, {"title": "Nobody"}]}}
+    cache = {}
+    got = credits.identities(Web(), ["Direct", "Nickname", "Nobody"], cache)
+    assert got["Nickname"]["page"] == "Real Name" and got["Direct"]["person"] and "Nobody" not in got
+    assert len(asked) == 3
+    assert credits.identities(Web(), ["Direct", "Nickname", "Nobody"], cache) == got and len(asked) == 3
