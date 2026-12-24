@@ -522,7 +522,8 @@ class Engine:
             nonlocal written
             asked = n
             if not out.effects.idle and time.monotonic() - self.effects_at < TURNING_SECONDS:
-                n = min(n, max(0, int(out.pcm.rate * CLOSE_SECONDS) - out.pcm.delay()))
+                keep = max(int(out.pcm.rate * CLOSE_SECONDS), 3 * out.pcm.period_frames)
+                n = min(n, max(0, keep - out.pcm.filled()))
                 if not n:
                     out.pcm.start()
                     time.sleep(0.005)

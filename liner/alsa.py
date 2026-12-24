@@ -230,6 +230,12 @@ class Pcm:
         d = _long()
         return max(0, d.value) if _delay(self._h, C.byref(d)) == 0 else 0
 
+    def filled(self) -> int:
+        """Frames waiting in the buffer. Unlike delay(), this leaves out what is already on its
+        way beyond it, which on Bluetooth is a good part of a second."""
+        free = _avail(self._h)
+        return max(0, self.buffer_frames - free) if free >= 0 else 0
+
     def pause(self, on: bool) -> bool:
         return self.can_pause and _pause(self._h, int(on)) == 0
 

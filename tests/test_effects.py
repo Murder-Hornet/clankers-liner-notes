@@ -1,6 +1,7 @@
 """The optional effects: they do what their knobs say, and nothing at all when they are off."""
 
 import json
+import time
 
 import numpy as np
 import pytest
@@ -352,3 +353,21 @@ def test_browsers_make_the_same_sound(tmp_path):
         assert theirs[0] == pytest.approx(ours[0], abs=1.0 if kind == "compressor" else 0.1), (kind, db)
         if kind == "tube":
             assert theirs[1:] == pytest.approx(ours[1:], abs=0.3)
+
+
+def test_effects_play_on_outputs_that_lag_behind(rig, tmp_path, monkeypatch):  # noqa: F811
+    """Bluetooth headphones report a delay of their own, which must not count as a full buffer."""
+    from liner import alsa
+    pcm = next(v for v in vars(alsa).values() if isinstance(v, type) and hasattr(v, "delay"))
+    real = pcm.delay
+    monkeypatch.setattr(pcm, "delay", lambda self: real(self) + self.rate // 4 if rig.engine.active else 0)
+    written, write = [0], pcm.write
+    monkeypatch.setattr(pcm, "write", lambda self, data, n: (written.__setitem__(0, written[0] + n), write(self, data, n))[1])
+    sf.write(tmp_path / "a.wav", noise(44100, 24), 44100, subtype="PCM_24")
+    rig.engine.cmd_effects(setup(tube={}))
+    rig.engine.cmd_play(items(tmp_path / "a.wav")[0])
+    until = time.monotonic() + 5
+    while written[0] < 44100 and time.monotonic() < until:
+        time.sleep(0.02)
+    rig.engine.cmd_stop()
+    assert written[0] >= 44100
