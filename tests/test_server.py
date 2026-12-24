@@ -308,3 +308,10 @@ def test_song_filters_and_sorting(app, music):
     assert albums(q=hires[0]) and albums(q="nosuchalbum") == []
     assert len(albums(longer="x")) == len(everything) and albums(longer="99999") == []
     assert L.albums_total({"quality": "hires"})["albums"] == 1
+
+
+def test_artists_come_with_a_cover_for_each_album(app):
+    for a in app.library.artists():
+        assert len(a["records"]) == a["albums"]
+    alpha = next(a for a in app.library.artists() if a["name"] == "Alpha")
+    assert [r["title"] for r in alpha["records"]] == ["First"]

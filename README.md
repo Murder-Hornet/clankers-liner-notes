@@ -125,7 +125,7 @@ up, with its pictures, to one file. On the other server, add the music, let the 
 import the file. Albums are recognised by their files or their track lengths, so folders may
 differ. Playlists, settings and your music are not in the file.
 
-**Lists**: names get the most room and wrap instead of being cut off. Drag a column's edge to resize it, or double-click the edge to reset the page's columns.
+**Lists**: Artists shows one small cover per album, to the same scale in every row. In all lists, names get the most room and wrap instead of being cut off. Drag a column's edge to resize it, or double-click the edge to reset the page's columns.
 
 ### Albums without proper names
 

@@ -84,11 +84,14 @@ const ALBUM_COLUMNS = [
   ["genre", "Genre", "genre", a => a.genre],
   ["quality", "Quality", "qual", albumQuality, true],
 ];
+// One cover per album, all rows on the same scale, so the strips also compare like a bar chart.
+const stack = a => h("span", { class: "strip" }, h("span", { class: "sr" }, count(a.albums, "album")),
+  a.records.map(r => h("a", { href: `#/album/${r.id}`, title: r.title, "aria-label": r.title, tabindex: "-1" }, art(r.cover, 160))));
 const ARTIST_COLUMNS = [
   ["name", "Artist", "name", a => link(`/artist/${a.id}`, a.name, "t")],
-  ["albums", "Albums", "num wide", a => a.albums, true],
+  ["albums", "Albums", "stack", stack, true],
   ["tracks", "Songs", "num wide", a => a.tracks, true],
-  ["duration", "Length", "len", a => time(a.duration), true],
+  ["duration", "Length", "len total", a => time(a.duration), true],
   ["genre", "Genre", "genre", a => a.genres],
 ];
 
@@ -120,8 +123,8 @@ function table(columns, items, sort, onsort, row) {
 
 // Short columns get just the room they need; names share the rest and wrap when even that is not enough.
 // Dragged widths are kept per page, on this device.
-const SHORT = { year: 54, len: 88, "len song": 78, num: 68, "num wide": 78, qual: 112 };
-const SHARE = { name: 340, who: 210, alb: 260, genre: 110 };
+const SHORT = { year: 54, len: 88, "len song": 78, "len total": 96, num: 68, "num wide": 78, qual: 112 };
+const SHARE = { name: 340, who: 210, alb: 260, stack: 460, genre: 110 };
 const widthsKey = () => `widths-${location.hash.slice(2).split(/[/?]/)[0] || "home"}`;
 function resizable(el, columns, grips) {
   const heads = columns.map(c => ({ key: c[0], short: c[2] in SHORT, usual: SHORT[c[2]] || SHARE[c[2]], th: grips.get(c[0]).parentElement }));
@@ -522,6 +525,7 @@ export async function artists() {
       h("div", { class: "people" }, xs.map(a => h("a", { href: `#/artist/${a.id}`, class: "person" }, art(a.image, 160, "round"),
         h("span", {}, h("b", {}, a.name), h("small", {}, count(a.albums, "album"))))))));
   const box = h("div");
+  box.style.setProperty("--most", Math.max(1, ...list.map(a => a.albums - 1)));
   const draw = () => fill(box, !list.length ? h("p", { class: "empty" }, "No artists here yet.")
     : asList("artists") ? sortableTable(ARTIST_COLUMNS, list, artistRow, ["name", "asc"]) : tiles());
   draw();

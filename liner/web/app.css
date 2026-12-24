@@ -155,6 +155,12 @@ section > h2 { margin-bottom: 14px; }
 .list .num.wide { width: 82px; }
 .list .len, .list .num { padding-right: 12px; }
 .list .genre { width: 13%; }
+.list .stack { width: 40%; }
+.strip { display: flex; container-type: inline-size; height: 36px; }
+.strip a { flex: none; width: min(39px, (100cqw - 36px) / var(--most, 1)); height: 36px; }
+.strip a:is(:hover, :focus-visible) { position: relative; z-index: 1; }
+.strip a:hover .art { outline: 2px solid var(--lamp); }
+.list .strip .art { width: 36px; box-shadow: 0 0 0 1px var(--bg); }
 .list .qual { width: 112px; }
 .list .act { width: 44px; padding: 0; }
 .list .playnow { position: absolute; left: 6px; top: 6px; width: 40px; height: 40px; border-radius: 4px; background: #000a; color: #fff; opacity: 0; }
@@ -187,7 +193,8 @@ section > h2 { margin-bottom: 14px; }
   .list .year { width: 48px; }
   .list .len { width: 80px; padding-right: 8px; }
   .list .num.wide { width: 58px; padding-right: 8px; }
-  .list .num.wide ~ .len { display: none; }
+  .list .num.wide ~ .len, .list .stack ~ .num.wide { display: none; }
+  .list .stack { width: 46%; }
 }
 
 /* hero */

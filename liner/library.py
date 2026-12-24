@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections import defaultdict
 
 from .connections import crew
 from .db import Database
@@ -139,7 +140,13 @@ class Library:
         return al
 
     def artists(self) -> list[dict]:
-        return self.db.all("""SELECT ar.id, ar.name, ar.sort, ar.genres,
+        records = defaultdict(list)  # each artist's albums, oldest first
+        for r in self.db.all("""SELECT DISTINCT t.a, al.id, al.title, al.cover, coalesce(al.original_date, al.date, '9999') AS y
+            FROM albums al JOIN (SELECT artist_id AS a, album_id FROM tracks WHERE missing=0 UNION
+              SELECT x.artist_id, x.id FROM albums x JOIN tracks t ON t.album_id=x.id WHERE t.missing=0) t
+            ON t.album_id=al.id ORDER BY y, al.title"""):
+            records[r["a"]].append({"id": r["id"], "title": r["title"], "cover": r["cover"]})
+        rows = self.db.all("""SELECT ar.id, ar.name, ar.sort, ar.genres,
             coalesce(ar.image, (SELECT cover FROM albums al WHERE al.artist_id=ar.id
               AND cover IS NOT NULL LIMIT 1)) AS image,
             count(DISTINCT t.album_id) AS albums, count(*) AS tracks,
@@ -149,6 +156,7 @@ class Library:
               SELECT al.artist_id, t.id, t.album_id, t.duration FROM tracks t JOIN albums al ON al.id=t.album_id
               WHERE t.missing=0) t ON t.a=ar.id
             GROUP BY ar.id ORDER BY ar.sort""")
+        return [{**r, "records": records[r["id"]]} for r in rows]
 
     def artist(self, artist_id: int) -> dict | None:
         ar = self.db.one("SELECT * FROM artists WHERE id=?", artist_id)
