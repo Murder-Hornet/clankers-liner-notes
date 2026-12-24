@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-from . import alsa
+from . import alsa, effects
 from .db import Database
 from .reserve import give_back
 from .speakers import Speakers
@@ -50,6 +50,7 @@ class Player:
         self._closing = False
         self._volume: int | None = None
         self._sent_queue: list[str] | None = None
+        self._effects: dict | None = None
         self._missed = False         # a command did not reach the other computer
         self.speakers = Speakers(self._on_event, self._speaker_back, self._speaker_gone)
         self._restore()
@@ -295,7 +296,7 @@ class Player:
                 "state": self.state, "index": self.index, "repeat": self.repeat,
                 "shuffle": self.shuffle, "position": self._now(), "ended": self.ended,
                 "stream": self.stream, "notice": self.notice,
-                "output": self.output(), "volume": self._volume,
+                "output": (out := self.output()) and {**out, "effects": self.effects_possible()}, "volume": self._volume,
                 "queue": [{"qid": x["qid"], **info[x["track_id"]]} for x in q
                           if x["track_id"] in info],
             }
@@ -496,6 +497,7 @@ class Player:
     def _send_device(self):
         out = self.output()
         if out:
+            self._send_effects()
             self._send("device", device=self.device_config(), preroll_ms=self.db.get("preroll_ms", 200))
             self._refresh_volume(out)
 
@@ -504,9 +506,39 @@ class Player:
         out = self.output() or {}
         config = {k: out.get(k) for k in CONFIG}
         config["caps"] = self.db.get("device_caps", {}).get(out.get("id"))
+        if self.effects_possible() and effects.active(self.effects()):
+            config["dop"] = False  # DSD has to become PCM before anything can be done to it
         if out.get("speaker"):
             config.update(id=out["id"].split("|", 1)[1], transport=out["transport"])
         return config
+
+    # -- effects -----------------------------------------------------------
+
+    def effects(self) -> dict:
+        """What the listener has set, whether or not the present output can do it."""
+        if self._effects is None:
+            self._effects = effects.clean(self.db.get("effects"))
+        return self._effects
+
+    def effects_possible(self) -> bool:
+        """Whether the chosen output can run effects."""
+        ref = self._speaker()
+        return self.speakers.effects(ref) if ref else effects.available
+
+    def _send_effects(self):
+        if self.effects_possible():
+            self._send("effects", effects=self.effects())
+
+    def set_effects(self, given: dict) -> dict:
+        with self.lock:
+            was = effects.active(self.effects())
+            self._effects = effects.clean(given)
+            self.db.set("effects", self._effects)
+            if was != effects.active(self._effects) and (self.output() or {}).get("dop"):
+                self._send_device()
+            else:
+                self._send_effects()
+            return self._effects
 
     # -- another computer --------------------------------------------------
 

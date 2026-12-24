@@ -13,7 +13,10 @@ anywhere in this file. Consecutive tracks with the same sample rate and channel
 count are written to the device as one uninterrupted stream, which is what makes
 playback gapless.
 
-DSD is the one exception: hardware that does not take it needs it converted to
+The one stage that changes samples is effects.py, and only while the listener has effects
+turned on. Without them it is not called, and the path is exactly as described above.
+
+DSD is the other exception: hardware that does not take it needs it converted to
 PCM. See dsd.py.
 """
 
@@ -31,7 +34,7 @@ from collections import deque
 import numpy as np
 import soundfile as sf
 
-from . import alsa, dsd, parts
+from . import alsa, dsd, effects, parts
 from .ape import Ape
 from .reserve import Reservation, give_back
 
@@ -39,6 +42,9 @@ BUFFER_SECONDS = 12
 BLOCK_FRAMES = 8192
 PAUSE_RELEASE_SECONDS = 15
 IDLE_RELEASE_SECONDS = 3
+SLICE_FRAMES = 1024     # with effects on, work in small steps so that a turned knob is heard soon
+CLOSE_SECONDS = 0.12    # and for this long keep little in the device's own buffer
+TURNING_SECONDS = 20    # after the last change
 
 _PCM_BITS = {"PCM_S8": 8, "PCM_U8": 8, "PCM_16": 16, "PCM_24": 24, "PCM_32": 32}
 # WAV/FLAC order (FL FR FC LFE BL BR SL SR) -> ALSA order (FL FR RL RR FC LFE SL SR)
@@ -139,6 +145,11 @@ def fit_channels(x: np.ndarray, out: int) -> np.ndarray:
     return x
 
 
+def effects_config(given) -> dict | None:
+    config = effects.clean(given)
+    return config if effects.active(config) else None
+
+
 class Segment:
     """A track's place in the output stream."""
 
@@ -207,6 +218,12 @@ class Output:
             self.close()
             raise
         self.hardware = hardware
+        self.fresh_effects()
+
+    def fresh_effects(self):
+        """Forget the sound that came before, as after a jump to another place."""
+        bits = min(alsa.FORMATS[self.container][1], self.pcm.sbits or 32)
+        self.effects = effects.Processor(self.pcm.rate, self.channels, bits)
 
     def _open(self, device: str, cfg: dict) -> alsa.Pcm:
         try:
@@ -290,6 +307,8 @@ class Engine:
         self.position = 0.0
         self.xruns = 0
         self.close_requested = False
+        self.effects: dict | None = None
+        self.effects_at = -1e9
 
     # -- commands (called from the stdin thread) ---------------------------
 
@@ -302,6 +321,12 @@ class Engine:
                 if self.active:
                     self._reload_here()
             self.cv.notify_all()
+
+    def cmd_effects(self, effects: dict | None = None, **_):
+        config = effects_config(effects)
+        with self.cv:
+            if config != self.effects:
+                self.effects, self.effects_at = config, time.monotonic()
 
     def cmd_play(self, item: dict, position: float = 0.0, upcoming=(), paused=False, **_):
         with self.cv:
@@ -448,6 +473,7 @@ class Engine:
         written = 0            # frames handed to the device since it was (re)started
         marks: deque = deque() # (written at start, segment, first frame)
         data, frames, offset = None, 0, 0
+        taken = 0              # frames of the current chunk that are in `data` or were written
         padded = False
         paused_at = idle_since = None
         hw_paused = False
@@ -494,6 +520,13 @@ class Engine:
         def push(buf, n) -> int:
             """Non-blocking write that also starts the device once it is full."""
             nonlocal written
+            asked = n
+            if not out.effects.idle and time.monotonic() - self.effects_at < TURNING_SECONDS:
+                n = min(n, max(0, int(out.pcm.rate * CLOSE_SECONDS) - out.pcm.delay()))
+                if not n:
+                    out.pcm.start()
+                    time.sleep(0.005)
+                    return 0
             try:
                 w = out.pcm.write(buf, n)
             except alsa.AlsaError as e:
@@ -504,7 +537,7 @@ class Engine:
                 out.pcm.recover(e.errno)
                 return 0
             written += w
-            if w < n:
+            if w < asked:
                 out.pcm.start()
                 if w == 0:
                     out.pcm.wait(50)
@@ -512,8 +545,12 @@ class Engine:
 
         def silence(n):
             n += n % 2  # DoP markers alternate, so keep to whole pairs
-            while n > 0 and gen == self.gen and not self.paused:
-                n -= push(out.silence(n, written), n)
+            tail = None
+            if not out.effects.idle:  # what they still hold back, and whatever rings on
+                tail = pack(out.effects.run(np.zeros((n, out.channels), np.int32), self.effects), out.container)
+            done, width = 0, alsa.FORMATS[out.container][2] * out.channels
+            while done < n and gen == self.gen and not self.paused:
+                done += push(tail[done * width:] if tail else out.silence(n - done, written), n - done)
                 track_position()
 
         def drained() -> bool:
@@ -546,11 +583,12 @@ class Engine:
                 if must_close:
                     close()
                 if changed:
-                    data, padded = None, False
+                    data, taken, padded = None, 0, False
                     written = 0
                     marks.clear()
                     if out:
                         out.pcm.reset()
+                        out.fresh_effects()
                         hw_paused = False
 
                 if not active:
@@ -615,7 +653,7 @@ class Engine:
                         raise Unsupported("Choose an audio output first.")
                     carried, held = held, None
                     out = Output(device, seg, carried)
-                    data = None
+                    data, taken = None, 0
                     if self.preroll_ms:
                         silence(out.pcm.rate * self.preroll_ms // 1000)
                     if gen != self.gen:
@@ -627,24 +665,37 @@ class Engine:
                         if not seg.committed:
                             seg.committed = True
                             marks.append((written, seg, first))
-                    data = memoryview(pack(fit_channels(x, out.channels), out.container))
+                    now = None if out.dop else self.effects
+                    if now or not out.effects.idle:
+                        x = x[taken:taken + SLICE_FRAMES]
+                        y = out.effects.run(fit_channels(x, out.channels), now)
+                    else:
+                        x = x[taken:]
+                        y = fit_channels(x, out.channels)
+                        out.effects.pass_by(y)
+                    data = memoryview(pack(y, out.container))
                     frames, offset = len(x), 0
+                    taken += frames
                     width = len(data) // frames
                     padded = False
                 offset += push(data[offset * width:], frames - offset)
                 if offset >= frames:
                     data = None
+                    if taken < len(chunk[1]):
+                        track_position()
+                        continue
+                    taken = 0
                     with self.cv:
                         if gen == self.gen and self.chunks and self.chunks[0] is chunk:
                             self.chunks.popleft()
-                            self.buffered -= frames / seg.info["rate"]
+                            self.buffered -= len(chunk[1]) / seg.info["rate"]
                             self.cv.notify_all()
                 track_position()
             except (Unsupported, OSError) as e:
                 kind = "unsupported" if isinstance(e, Unsupported) else "device"
                 message = str(e) if kind == "unsupported" else (e.strerror or str(e))
                 close()
-                data = None
+                data, taken = None, 0
                 with self.cv:
                     stale = gen != self.gen
                     token = chunk[0].token if chunk else (

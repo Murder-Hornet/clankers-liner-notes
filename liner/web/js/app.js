@@ -2,6 +2,7 @@ import { api, on, store } from "./api.js";
 import { initPlayer } from "./player.js";
 import { fill, h, icon } from "./ui.js";
 import * as views from "./views.js";
+import { effectsPage } from "./rack.js";
 
 const main = document.getElementById("main");
 const routes = [
@@ -9,7 +10,7 @@ const routes = [
   [/^\/artists$/, views.artists], [/^\/artist\/(?<id>\d+)$/, views.artist], [/^\/songs$/, views.songs],
   [/^\/playlists$/, views.playlists], [/^\/playlist\/(?<id>\d+)$/, views.playlist],
   [/^\/(?:person|studio)\/(?<id>\d+)$/, views.maker],
-  [/^\/search$/, views.search], [/^\/settings$/, views.settings],
+  [/^\/search$/, views.search], [/^\/settings$/, views.settings], [/^\/effects$/, effectsPage],
 ];
 
 // Every page visited gets a number, kept in the browser's history. The pages behind this one are
@@ -85,7 +86,7 @@ document.getElementById("nav").append(
   item("/search", "search", "Search"), item("/", "home", "Home"), item("/albums", "albums", "Albums"),
   item("/artists", "artists", "Artists"), item("/songs", "songs", "Songs"),
   h("div", { class: "navhead" }, item("/playlists", "playlist", "Playlists")), lists,
-  h("span", { class: "grow" }), item("/settings", "gear", "Settings"));
+  h("span", { class: "grow" }), item("/effects", "effects", "Effects"), item("/settings", "gear", "Settings"));
 document.getElementById("tabs").append(
   item("/", "home", "Home"), item("/albums", "albums", "Albums"), item("/artists", "artists", "Artists"),
   item("/playlists", "playlist", "Playlists"), item("/search", "search", "Search"), item("/settings", "gear", "Settings"));

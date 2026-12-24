@@ -51,6 +51,7 @@ const P = {
   muted: '<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5zM16 9.5l5 5M21 9.5l-5 5"/>',
   minus: '<path d="M6 12h12"/>',
   plus: '<path d="M6 12h12M12 6v12"/>',
+  effects: '<circle cx="12" cy="13" r="6"/><path d="m12 13-2.700-2.700M4.500 19.500l.8-.7M19.500 19.500l-.8-.7M12 3.500v1M3 11.500h1M21 11.500h-1"/>',
   download: '<path d="M12 4v11M7.5 11 12 15.5 16.5 11M5 20h14"/>',
 };
 export const icon = name => h("span", {

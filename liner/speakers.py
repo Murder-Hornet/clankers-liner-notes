@@ -28,6 +28,7 @@ class Speaker:
         self.session = None
         self.sent = 0  # commands so far, to notice when some got lost on the way
         self.devices: list[dict] = []
+        self.effects = False  # older desktop apps cannot run them
         self.outbox: asyncio.Queue | None = None  # None while not connected
         self.listed = threading.Event()
         self.leaving: asyncio.TimerHandle | None = None
@@ -66,6 +67,10 @@ class Speakers:
     def name(self, ref: str) -> str | None:
         s = self.all.get(ref)
         return s and s.name
+
+    def effects(self, ref: str) -> bool:
+        s = self.all.get(ref)
+        return bool(s and s.effects)
 
     def send(self, ref: str, message: dict) -> bool:
         s = self.all.get(ref)
@@ -109,6 +114,7 @@ class Speakers:
                 raise ValueError
             s = self.all.get(ref) or self.all.setdefault(ref, Speaker(ref, ""))
             s.name, s.devices = str(hello["name"])[:80] or "Computer", _devices(hello["devices"])
+            s.effects = bool(hello.get("effects"))
             same = s.session == hello["session"] and hello.get("seen") == s.sent
             s.session = hello["session"]
             if s.leaving:

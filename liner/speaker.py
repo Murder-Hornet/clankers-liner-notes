@@ -11,7 +11,7 @@ import re
 import sys
 import threading
 
-from . import alsa, engine
+from . import alsa, effects, engine
 from .stream import FORMATS, RemoteSource
 
 
@@ -38,7 +38,7 @@ class Speaker(engine.Engine):
         def work():
             found = alsa.list_devices(skip_probe=skip)
             self.known = {d["id"] for d in found}
-            self.emit(event="devices", devices=found)
+            self.emit(event="devices", devices=found, effects=effects.available)
         threading.Thread(target=work, daemon=True).start()
 
     def cmd_device(self, device: dict, preroll_ms: int = 200, **_):

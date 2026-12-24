@@ -17,7 +17,7 @@ fi
 
 command -v uv >/dev/null || { echo "Please install uv first: https://docs.astral.sh/uv/"; exit 1; }
 uv sync --quiet --no-dev
-packaging/build-dst.sh || echo "The decoder for compressed SACD images could not be compiled."
+packaging/build-native.sh || echo "The effects and the decoder for compressed SACD images could not be compiled."
 if command -v dpkg-deb >/dev/null; then packaging/build-deb.sh >/dev/null; fi
 
 mkdir -p "$(dirname "$unit")"

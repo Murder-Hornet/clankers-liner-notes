@@ -50,7 +50,7 @@ try:  # written by packaging/build-deb.sh; a checkout has none and is never remi
     PACKAGE = json.loads(Path("/usr/lib/liner-desktop/package.json").read_text())
 except (OSError, ValueError):
     PACKAGE = {}
-COMMANDS = {"device", "play", "upcoming", "pause", "resume", "seek", "stop", "devices"}
+COMMANDS = {"device", "play", "upcoming", "pause", "resume", "seek", "stop", "devices", "effects"}
 ALONE_SECONDS = 40  # how long music goes on without word from the server; it gives up on us at 45
 
 MPRIS_XML = """<node>
@@ -284,6 +284,7 @@ class Speaker:
             return
         self.life = secrets.token_hex(8)  # tells the server whether this is still the same engine
         self.seen, self.devices, self.track, self.began = 0, None, None, time.monotonic()
+        self.effects = False
         self.pipe = self.engine.get_stdin_pipe()
         lines = Gio.DataInputStream.new(self.engine.get_stdout_pipe())
         lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self._line, self.serial)
@@ -321,7 +322,7 @@ class Speaker:
             self.last = text.strip() or self.last
             return
         if e["event"] == "devices":
-            first, self.devices = self.devices is None, e["devices"]
+            first, self.devices, self.effects = self.devices is None, e["devices"], bool(e.get("effects"))
             if first:
                 self._open(serial)
         elif e["event"] == "track":
@@ -362,7 +363,7 @@ class Speaker:
         self._company()
         self._explain()
         self._send(json.dumps({"id": self.id, "name": socket.gethostname(), "session": self.life, "seen": self.seen,
-                               "devices": self.devices}))
+                               "devices": self.devices, "effects": self.effects}))
         if self.track:  # it may have changed while we were cut off
             self._send(self.track)
 

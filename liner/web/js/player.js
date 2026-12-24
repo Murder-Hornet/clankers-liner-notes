@@ -1,6 +1,8 @@
 // Player bar, full-screen now playing, queue, connections and the pop-up card.
 import { act, api, current, on, position, setReceiver, store } from "./api.js";
 import { art, btn, dialog, fill, grip, h, icon, iconBtn, khz, menu, sentAs, sortable, time, toast, year } from "./ui.js";
+import { effectsOn } from "./effects.js";
+import { effectNames } from "./rack.js";
 import { addToPlaylist, artistLink, markPlaying, pickOutput, pref } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -14,6 +16,7 @@ function signal(p) {
   if (!s) return null;
   const { output: o } = s, i = { ...s.source, ...s.source.original }; // what the file is, however it was sent
   const sent = sentAs(i);
+  if (effectsOn()) return { from: i.lossy || i.dsd ? `${i.format}` : `${i.format} ${i.bits ? `${i.bits}-bit ` : ""}${khz(i.rate)}`, brief: sent || (i.dsd ? i.format : `${i.format} ${i.bits ? `${i.bits}/` : ""}${+(i.rate / 1000).toFixed(1)}`), state: "Effects", good: false };
   if (i.dsd && !sent) return { from: i.format, brief: i.format, state: i.dop ? "Bit-perfect" : "Converted", good: !!i.dop };
   const brief = `${i.format} ${i.bits ? `${i.bits}/` : ""}${+(i.rate / 1000).toFixed(1)}`;
   const from = i.lossy ? `${i.format} ${khz(i.rate)}` : `${i.format} ${i.bits ? `${i.bits}-bit ` : ""}${khz(i.rate)}`;
@@ -27,19 +30,20 @@ function showSignal() {
   const o = s.output;
   const steps = [
     ["File", x.from, s.source.lossy ? "MP3 is lossy: some detail was discarded when the file was made." : "Lossless"],
-    sentAs(s.source) ? ["Player", `Compressed at ${khz(s.source.rate)}`, "Some detail is discarded to save data. No gain, normalization or crossfade."] :
+    sentAs(s.source) ? ["Player", `Compressed at ${khz(s.source.rate)}`, `Some detail is discarded to save data.${effectsOn() ? "" : " No gain, normalization or crossfade."}`] :
     s.source.dsd ? ["Player", s.source.dop ? "DSD bits passed through untouched" : `Converted to ${khz(s.source.rate)} PCM`, s.source.dop ? "Carried as DoP, for a DAC that plays DSD" : "DSD needs a DAC that plays it. This conversion adds no gain or limiting; SACDs often sound quieter than CDs."] :
-    ["Player", s.source.lossy ? "Decoded at 32-bit" : "Samples passed through untouched", "No gain, normalization, crossfade or resampling"],
+    ["Player", s.source.lossy ? "Decoded at 32-bit" : effectsOn() ? "Samples passed on to the effects" : "Samples passed through untouched", "No normalization, crossfade or resampling here"],
     s.source.sent && ["Sent to", p.output?.speaker_name || "", sentAs(s.source) ? `${sentAs(s.source)} kbit/s, lossy, to use less data. You can change this under “Play on”.`
       : `${s.source.sent === "pcm" ? "Uncompressed" : "FLAC, lossless"}: the same samples arrive there.`],
+    effectsOn() && ["Effects", effectNames().join(" → "), "They change the sound on purpose. Switch them off under Effects to hear the song untouched."],
     ["Output", p.output?.name || "", o.converted && !s.source.dsd ? "This output does not support the song’s format, so the audio is converted. You allowed this in the output settings."
       : p.output?.id?.endsWith("|browser") ? "The browser and this device’s own mixer control the final format."
       : o.shared ? "The desktop mixer controls the final format and may resample."
-        : `${khz(o.rate)}, ${o.bits}-bit${o.exact ? ". The hardware receives exactly what is in the file." : ""}`],
+        : `${khz(o.rate)}, ${o.bits}-bit${o.exact && !effectsOn() ? ". The hardware receives exactly what is in the file." : ""}`],
   ].filter(Boolean);
   const usage = streaming() && h("section", { class: "traffic" }, h("h3", {}, "Data used"),
     bandwidth(() => !usage.isConnected), h("small", { class: "dim" }, AHEAD));
-  dialog("Signal path", [h("ol", { class: "signal" }, steps.map(([a, b, c]) => h("li", {}, h("small", {}, a), h("b", {}, b), h("span", { class: "dim" }, c)))), usage]);
+  const d = dialog("Signal path", [h("ol", { class: "signal" }, steps.map(([a, b, c]) => h("li", {}, h("small", {}, a), h("b", {}, b), h("span", { class: "dim" }, c)))), usage, h("div", { class: "row end" }, btn("Effects", () => { d.close(); closeSheet(); setTimeout(() => { location.hash = "/effects"; }, 60); }, { ico: "effects" }))]);
 }
 
 // -- how much data streaming uses -------------------------------------------
@@ -273,7 +277,7 @@ function buildSheet() {
         ["Go to artist", () => { closeSheet(); setTimeout(() => { location.hash = `/artist/${t.artist_id}`; }, 60); }]]);
     })),
     h("div", { class: "stage" }, cover, h("div", { class: "side" }, text, part(seekbar()), part(controls()), part(volume()), part(receiverVolume()),
-      h("div", { class: "row foot" }, part(signalBadge()), h("span", { class: "grow" }), iconBtn("speaker", "Choose output", pickOutput),
+      h("div", { class: "row foot" }, part(signalBadge()), h("span", { class: "grow" }), iconBtn("effects", "Effects", () => { closeSheet(); setTimeout(() => { location.hash = "/effects"; }, 60); }), iconBtn("speaker", "Choose output", pickOutput),
         part(linkBadge()), iconBtn("queue", "Queue", () => openPanel("queue"))))));
   let shown;
   part({
@@ -462,6 +466,7 @@ export function initPlayer() {
   buildBar();
   buildSheet();
   let last;
+  on("effects", () => { if (store.player) parts.forEach(p => p.update()); });
   on("player", ({ trackChanged, queueChanged }) => {
     parts.forEach(p => p.update());
     const t = current();

@@ -1,6 +1,7 @@
 // The now-playing screen for a monitor or TV. It only watches; nothing here can control playback.
 import { back, frame } from "./backdrop.js";
 import { api, current, on, position, store } from "./api.js";
+import { effectsOn } from "./effects.js";
 import { fill, h, icon, khz, long, time, sentAs } from "./ui.js";
 
 const ROWS = 12, PAUSED_FOR = 10 * 60e3;
@@ -71,6 +72,7 @@ function status(p) {
   if (p.state !== "playing") return "Paused";
   if (!p.stream) return "";
   const { source: i, output: o } = p.stream;
+  if (effectsOn()) return `${i.format} ${i.dsd ? "" : khz(i.rate)} · Effects`.replace("  ", " ");
   if (sentAs(i)) return `${i.format} · Sent as ${sentAs(i)}`;
   if (i.dsd) return i.dop ? `${i.format} · Bit-perfect` : `${i.format} · Converted to ${khz(i.rate)}`;
   const path = o.converted ? "Converted" : o.shared ? "Shared mixer" : o.exact && !i.lossy ? "Bit-perfect" : "Direct";
@@ -116,6 +118,7 @@ const drift = () => {
 };
 
 on("player", draw);
+on("effects", () => store.player && draw());
 let again;
 on("enriched", () => { clearTimeout(again); again = setTimeout(() => current() && made(current()), 1500); });
 addEventListener("resize", fit);

@@ -2,6 +2,7 @@
 # Build dist/liner-desktop.deb, the client for Debian, Ubuntu and Mint.
 set -eu
 cd "$(dirname "$0")/.."
+packaging/build-native.sh
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -10,14 +11,17 @@ install -Dm755 desktop/liner-desktop "$root/usr/bin/liner-desktop"
 install -Dm644 desktop/liner-desktop.desktop "$root/usr/share/applications/liner-desktop.desktop"
 install -Dm644 liner/web/icon.svg "$root/usr/share/icons/hicolor/scalable/apps/liner-desktop.svg"
 install -Dm644 liner/web/icon-192.png "$root/usr/share/icons/hicolor/192x192/apps/liner-desktop.png"
-modules="alsa ape dsd engine parts reserve speaker stream"
+modules="alsa ape dsd effects engine parts reserve speaker stream"
 for f in __init__ $modules; do
     install -Dm644 "liner/$f.py" "$root/usr/lib/liner-desktop/liner/$f.py"
+done
+for lib in liner/_effects-*.so; do  # compiled by build-native.sh; without it the app has no effects
+    [ -e "$lib" ] && install -Dm644 "$lib" "$root/usr/lib/liner-desktop/$lib"
 done
 mkdir -p "$root/DEBIAN" dist
 # The app compares this with what its server offers. The version number itself is left out of the
 # checksum, so a release that only changes the server does not ask anyone to update.
-build=$( (cat desktop/liner-desktop; for f in $modules; do cat "liner/$f.py"; done) | sha256sum | cut -c1-16)
+build=$( (cat desktop/liner-desktop; for f in $modules; do cat "liner/$f.py"; done; cat liner/effects.c) | sha256sum | cut -c1-16)
 printf '{"version": "%s", "build": "%s"}\n' "$version" "$build" > "$root/usr/lib/liner-desktop/package.json"
 cat > "$root/DEBIAN/control" <<EOF
 Package: liner-desktop

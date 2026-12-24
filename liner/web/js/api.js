@@ -25,7 +25,7 @@ export async function act(path, body = {}) {
   }
 }
 
-export const store = { player: null, scan: null, receiver: null, hello: null, online: false, at: 0 };
+export const store = { player: null, scan: null, receiver: null, effects: null, hello: null, online: false, at: 0 };
 const listeners = {};
 export const on = (name, fn) => (listeners[name] ||= []).push(fn);
 export const fire = (name, data) => (listeners[name] || []).forEach(fn => fn(data));
@@ -62,6 +62,7 @@ function connect() {
     if (m.scan) { store.scan = m.scan; fire("scan"); }
     if (m.player) setPlayer(m.player);
     if ("receiver" in m) setReceiver(m.receiver);
+    if (m.effects) { store.effects = m.effects; fire("effects", m.effects_by); }
     if (m.display) { store.display = m.display; fire("display"); }
     if (m.playlists) fire("playlists");
     if (m.enriched) fire("enriched", m.enriched);

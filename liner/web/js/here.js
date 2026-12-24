@@ -3,6 +3,7 @@
 // Songs arrive as whole files, so a browser can resume them after a dropout and keep playing
 // with the screen locked. Coming songs are fetched completely before they are needed.
 import { act, current, on, position, store } from "./api.js";
+import { Rack } from "./effects.js";
 
 const ALONE = 170000;            // go quiet after this long without the server, which gives up at 180 s
 const PATIENCE = 45000;          // keep trying to fetch a song for this long
@@ -30,6 +31,30 @@ const emit = (event, more = {}) => {
   if (event === "track") told = text; else if (event === "ended" || event === "error") told = null;
   if (ws?.readyState === 1) ws.send(text);
 };
+
+// -- effects -----------------------------------------------------------------
+
+let graph = null, fx = null;    // the audio graph exists only once effects were wanted
+
+/** Bring the effects in line with what is set. A player that was once led through the graph
+ *  stays there, but with effects off the graph only passes sound on. */
+function tune() {
+  const wanted = fx?.on && fx.chain.some(e => e.on);
+  if (!els.length || (!graph && !wanted)) return;
+  if (!graph) {
+    const ctx = new AudioContext({ latencyHint: "playback" });
+    graph = { ctx, rack: null };
+    ctx.onstatechange = () => { if (ctx.state === "running") tune(); };
+  }
+  const { ctx } = graph;
+  if (ctx.state !== "running") { ctx.resume().catch(() => {}); if (!graph.rack) return; } // it needs a tap first, and the sound must not stop until then
+  if (!graph.rack) {
+    graph.rack = new Rack(ctx);
+    graph.rack.output.connect(ctx.destination);
+    for (const el of els) ctx.createMediaElementSource(el).connect(graph.rack.input);
+  }
+  graph.rack.set(wanted ? fx : null);
+}
 
 // -- songs -------------------------------------------------------------------
 
@@ -77,6 +102,7 @@ async function start(item, at = 0) {
 
 async function sound(mine, at) {
   if (paused) return;
+  if (graph && graph.ctx.state !== "running") graph.ctx.resume().catch(() => {});
   try { await cur.el.play(); } catch (e) {
     if (mine !== seq || e.name === "AbortError") return;
     unlocked = false;
@@ -181,6 +207,7 @@ const commands = {
     cur.el.currentTime = Math.min(at, Math.max(0, cur.source.duration - 0.1));
     emit("position", { token: cur.item.token, position: cur.el.currentTime });
   },
+  effects(m) { fx = m.effects; tune(); },
   stop,
 };
 
@@ -195,7 +222,7 @@ function connect() {
     retry = 500;
     clearTimeout(alone);
     alone = 0;
-    s.send(JSON.stringify({ id: ref, name: kind, session, seen, devices: outputs() }));
+    s.send(JSON.stringify({ id: ref, name: kind, session, seen, devices: outputs(), effects: "AudioContext" in window && "createMediaElementSource" in AudioContext.prototype }));
     if (told) s.send(told);
   };
   s.onmessage = e => {
@@ -252,7 +279,7 @@ if (!inApp) {
     await wait(400);
     if (!taken) { wanted = true; connect(); }
   });
-  document.addEventListener("click", () => { if (wanted) unlock(); }, true);
+  document.addEventListener("click", () => { if (wanted) { unlock(); tune(); } }, true);
   addEventListener("pagehide", e => { if (!e.persisted) emit("bye"); });
 }
 

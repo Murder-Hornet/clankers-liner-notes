@@ -862,6 +862,8 @@ export async function settings() {
         d.online && contactForm(d.contact)),
       moveSection(d),
       receiverSection(draw, d.receiver_auto),
+      h("section", {}, h("h2", {}, "Sound"), h("p", { class: "dim" }, "Equalizers, a compressor and tube warmth, for when you want them. They are off unless you turn them on."),
+        h("a", { class: "btn", href: "#/effects" }, icon("effects"), "Effects")),
       h("section", {}, h("h2", {}, "On this device"),
         h("label", { class: "toggle" }, h("span", {}, h("b", {}, "When I choose a song"), h("small", {}, "Applies to songs in lists. The Play buttons always play right away.")),
           h("select", { onchange: e => { pref.click = e.target.value; } },

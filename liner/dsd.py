@@ -71,7 +71,7 @@ def _disc(f) -> dict:
         raise ValueError("This SACD image has no stereo version.")
     if toc[21] & 15 == 0 and not _dst:
         raise ValueError("This SACD image is compressed. To play it, install a C compiler and run "
-                         "packaging/build-dst.sh.")
+                         "packaging/build-native.sh.")
     if toc[21] & 15 not in (0, 2) or toc[20] != 4 or toc[32] != 2:
         raise ValueError("This SACD image has an unusual format, which is not supported.")
     charset = "shift_jis" if toc[90] == 3 else None

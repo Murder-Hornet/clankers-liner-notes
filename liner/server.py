@@ -12,12 +12,13 @@ import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import __version__, parts, receiver, stream, transfer
+from . import __version__, effects, parts, receiver, stream, transfer
 from .art import ArtStore
 from .connections import connections, making, related, who
 from .db import Database
@@ -122,6 +123,7 @@ class App:
         self._analysing = asyncio.Lock()
         self._cache = StreamCache(data / "stream-cache")
         self.traffic = stream.Traffic()
+        self._presets = threading.Lock()
         self.db = Database(data / "liner.db")
         self.art = ArtStore(data / "art")
         self.library = Library(self.db)
@@ -160,7 +162,7 @@ class App:
                           "address": f"http://{lan_address()}:{self.port}", "desktop": self._offer()},
                 "display": self.db.get("display_background", BACKGROUNDS[0]),
                 "player": await asyncio.to_thread(self.player.snapshot),
-                "scan": self.scanner.status, "receiver": self.receiver.snapshot()}))
+                "scan": self.scanner.status, "receiver": self.receiver.snapshot(), "effects": self.player.effects()}))
             async for msg in ws:
                 if msg.type is WSMsgType.ERROR:
                     break
@@ -281,6 +283,9 @@ class App:
         post("/api/player/volume", lambda b, m: P.set_volume(int(b["percent"])))
 
         get("/api/devices", lambda q, m: P.devices())
+        get("/api/effects", lambda q, m: {"effects": effects.EFFECTS, "own": self.db.get("effects_presets", {}), "now": self.player.effects()})
+        post("/api/effects", self._set_effects)
+        post("/api/effects/preset", self._effects_preset)
         get("/api/bandwidth", lambda q, m: self.traffic.report(self._listener()))
         post("/api/output", lambda b, m: P.select_output(b["id"]))
         post("/api/output/prefs", lambda b, m: P.set_output_prefs(b["id"], **{
@@ -387,6 +392,28 @@ class App:
             self.db.set("display_background", b["display"])
             self.notify(display=b["display"])
 
+    def _set_effects(self, b, _):
+        now = self.player.set_effects(b)
+        self.notify(**{"effects": now, "effects_by": str(b.get("by", ""))[:40]})
+        return {"ok": True}
+
+    def _effects_preset(self, b, _):
+        """Keep the settings of one effect under a name of the listener's, or forget them."""
+        kind, name = b["id"], " ".join(str(b["name"]).split())[:40]
+        if kind not in effects.EFFECTS or not name or name in effects.EFFECTS[kind]["presets"]:
+            raise ValueError("Please choose another name.")
+        with self._presets:
+            own = self.db.get("effects_presets", {})
+            mine = own.setdefault(kind, {})
+            if b.get("set") is None:
+                mine.pop(name, None)
+            elif len(mine) >= 100 and name not in mine:
+                raise ValueError("That is a lot of presets. Please delete some first.")
+            else:
+                mine[name] = effects.clean_settings(kind, b["set"])
+            self.db.set("effects_presets", own)
+        return own
+
     def _listener(self) -> str | None:
         """The other computer or phone that is playing, if any."""
         return (self.db.get("output") or {}).get("speaker")
@@ -473,7 +500,10 @@ class App:
             if request.method != "HEAD":
                 file.seek(start)
                 while start < stop and (data := await asyncio.to_thread(file.read, min(65536, stop - start))):
-                    await resp.write(data)
+                    try:
+                        await resp.write(data)
+                    except ConnectionResetError:  # the listener skipped on, which is no error
+                        return resp
                     self._count(who, len(data))
                     start += len(data)
             await resp.write_eof()

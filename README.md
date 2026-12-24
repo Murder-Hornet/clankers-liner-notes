@@ -8,6 +8,7 @@ hand. You control it from a phone, a browser, or a Linux desktop app on any comp
 
 - **Untouched audio:** gapless, and bit-perfect to the sound card for lossless files it can play. Reads FLAC, WAV, AIFF, MP3, Monkey's Audio, DSD and SACD images (DSD is converted unless your DAC takes it directly).
 - **[Plays where you are](#play-it-where-you-are):** on the server, on the computer in front of you, or on your phone, also away from home over your own VPN or SSH tunnel. Lossless, or compressed with Opus for slow connections.
+- **[Effects, if you want them](#shape-the-sound):** a dynamics expander for over-loud masters, two equalizers, tube warmth and a compressor, in any order. Off by default, and with them off not a sample is changed.
 - **Your files, properly identified:** by tags, disc, or the number and lengths of the tracks. Your music files are only ever read.
 - **Liner notes for everything:** producers, engineers, session musicians, studios and the story behind the record.
 - **Runs by itself:** everything is looked up by your own server from public sources. No account, no cloud, no AI service.
@@ -58,6 +59,15 @@ bridge short dropouts, and the signal path always tells you what was done to the
 
 ![Three phone screens: choosing This phone with Opus 192, the player, and the signal path from a 24-bit FLAC file to the phone](docs/screenshots/play-on-phone.webp)
 
+### Shape the sound
+
+Five effects can be switched on one by one, adjusted while the music plays, and dragged into any order. Each has presets,
+and you can save your own.
+
+![The Effects page: the chain from song to output, with the dynamics expander and the curve of the parametric equalizer](docs/screenshots/effects.webp)
+
+[What each one does](#effects).
+
 ### On a phone
 
 ![Four phone screens: albums, one album, the player, and connections](docs/screenshots/phone.webp)
@@ -100,8 +110,8 @@ WebKitGTK 4.1, plus NumPy, python-soundfile, Jeepney and libopus to play on that
 ## Audio
 
 - **Direct outputs** open the hardware exclusively at each file's own sample rate. Samples reach
-  the driver exactly as stored. There is no volume scaling, normalization, crossfade, dither
-  or resampling in the code. The badge in the player bar shows the live signal path.
+  the driver exactly as stored. Unless you turn on [effects](#effects), there is no volume scaling,
+  normalization, crossfade, dither or resampling. The badge in the player bar shows the live signal path.
 - **Gapless:** consecutive tracks with the same sample rate are one continuous stream, even when
   the bit depth differs. MP3 encoder padding is removed. When the sample rate changes, the hardware
   clock must switch, so there is a short pause; no audio is lost.
@@ -117,6 +127,23 @@ WebKitGTK 4.1, plus NumPy, python-soundfile, Jeepney and libopus to play on that
 - **Yamaha receiver:** see below for turning the volume of the receiver itself up and down.
 - While a direct output is playing, other programs cannot use that sound card. It is handed
   back a few seconds after playback stops, or about 15 seconds after you pause.
+
+### Effects
+
+Everything above describes playback with effects off, which is how it starts. Under **Effects** you can turn on:
+
+| Effect | What it does | Some presets |
+|---|---|---|
+| Dynamics expander | For music mastered too loud. Lifts drum hits and moves loud and quiet passages further apart. It cannot restore peaks that were cut off in mastering, but it brings back contrast. | Loud modern master, Crushed, Just the drums |
+| Console EQ | Bass, mid and treble knobs in the manner of a 1970s British mixing desk, with switchable frequencies and a low cut | Warm, Smile, Voices forward |
+| Parametric EQ | Up to 10 bands of six shapes, edited by dragging points on the curve | Loudness, V shape, Small speakers |
+| Tube warmth | The soft distortion of a tube preamp or power amp. The presets are after the character of well-known tubes, not measurements of them. | 12AX7 preamp, 300B single-ended, EL34 push-pull |
+| Compressor and limiter | Holds back loud parts and lifts quiet ones | Car stereo, Party, Background music |
+
+- They run in the order shown on the page, in 64-bit arithmetic, and a last limiter keeps peaks from clipping. Changes fade in without a click, and gapless playback stays gapless.
+- The settings belong to the server, so they are the same for every output and everyone who controls it. The signal path shows **Effects** instead of **Bit-perfect** while any are on.
+- DSD is converted to PCM while effects are on, also for DACs that take it directly.
+- A desktop app needs version 1.16 or later for effects on its own outputs. Phones and browsers use their built-in audio processing, set up to match; only the compressor behaves slightly differently there.
 
 ### Yamaha receiver volume
 
@@ -272,6 +299,7 @@ uv run pytest
 | Path | What it does |
 | --- | --- |
 | `liner/engine.py`, `alsa.py`, `reserve.py` | Playback, in its own process |
+| `liner/effects.py`, `effects.c`, `web/js/effects.js` | Effects: settings, sound processing, and the same for browsers |
 | `liner/player.py` | Shared queue and transport |
 | `liner/speakers.py`, `speaker.py`, `stream.py`, `web/js/here.js` | Playing on other computers and phones |
 | `liner/scanner.py`, `tags.py`, `art.py` | Indexing |
