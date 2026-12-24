@@ -44,6 +44,16 @@ def host_allowed(host: str, extra: list[str]) -> bool:
         return "." not in name or name.endswith(_LOCAL_SUFFIXES) or name in extra
 
 
+def machine() -> str:
+    """Tells this computer from others, whatever address or tunnel it is reached through.
+    The desktop app works out the same value (this_machine there)."""
+    try:
+        ident = Path("/etc/machine-id").read_text().strip()
+    except OSError:
+        ident = ""
+    return hashlib.sha256(f"liner {ident} {socket.gethostname()}".encode()).hexdigest()[:16]
+
+
 def lan_address() -> str:
     """The address other machines would use. No packet is sent."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -218,7 +228,7 @@ class App:
                 return default
 
         get("/api/info", lambda q, m: {"app": "liner", "version": __version__,
-                                       "name": socket.gethostname()})
+                                       "name": socket.gethostname(), "machine": machine()})
         get("/api/player", lambda q, m: P.snapshot())
         get("/api/home", lambda q, m: L.home())
         get("/api/albums", lambda q, m: L.albums(q.get("sort", "artist"), num(q, "offset", 0, 10**9),

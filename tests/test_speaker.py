@@ -301,3 +301,17 @@ def test_songs_are_prepared_for_phones_once(serve, tmp_path):
     for bad in (f"/api/tracks/{s.ids[0]}/prepare?format=../x", "/api/tracks/99999/prepare?format=flac", "/stream/" + "0" * 40):
         with pytest.raises(urllib.error.HTTPError):
             ask(bad)
+
+
+def test_app_and_server_agree_on_which_computer_this_is():
+    """The address cannot tell: 127.0.0.1 may be a tunnel."""
+    import ast
+    import hashlib
+    from pathlib import Path
+
+    from liner.server import machine
+    source = (Path(__file__).parent.parent / "desktop" / "liner-desktop").read_text()
+    names = {"Path": Path, "hashlib": hashlib, "socket": socket}
+    wanted = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "this_machine"]
+    exec(compile(ast.Module(wanted, []), "liner-desktop", "exec"), names)
+    assert names["this_machine"]() == machine()

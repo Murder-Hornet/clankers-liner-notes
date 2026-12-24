@@ -149,6 +149,7 @@ music pauses; it never moves to the server's speakers by itself.
 
 **Away from home**, connect the phone to your own VPN (WireGuard or Tailscale, for example) and open the
 server's address as usual. If a firewall is on, allow port 4680 from the VPN's addresses as well.
+An SSH tunnel works too: `ssh -N -L 4680:127.0.0.1:4680 you@server`, then point the app at `127.0.0.1:4680`.
 
 ## Now-playing screen
 

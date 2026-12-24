@@ -7,7 +7,7 @@ media keys and the desktop's sound applet (MPRIS) to it. Music plays on the
 server's audio output, or on this computer's if you choose that under "Play on".
 """
 
-import ipaddress
+import hashlib
 import json
 import os
 import secrets
@@ -199,6 +199,15 @@ class Remote:
             print("command failed:", e.message, file=sys.stderr)
 
 
+def this_machine():
+    """The same value as machine() in the server's server.py."""
+    try:
+        ident = Path("/etc/machine-id").read_text().strip()
+    except OSError:
+        ident = ""
+    return hashlib.sha256(f"liner {ident} {socket.gethostname()}".encode()).hexdigest()[:16]
+
+
 class Speaker:
     """Offers this computer's sound outputs to the server. The engine runs as its own process
     (see liner/speaker.py); this passes messages between it and the server."""
@@ -214,16 +223,28 @@ class Speaker:
 
     def start(self, base):
         self.stop()
-        host = urlsplit(base).hostname
+        self.base = base
+        self._ask(self.serial)
+
+    def _ask(self, serial):
+        """Find out whether the server is this very computer, which then has nothing to add.
+        Its address does not tell: 127.0.0.1 can be a tunnel to another one."""
+        if serial == self.serial and self.base:
+            self.session.send_and_read_async(Soup.Message.new("GET", self.base + "/api/info"),
+                                             GLib.PRIORITY_DEFAULT, None, self._asked, serial)
+        return False
+
+    def _asked(self, session, result, serial):
         try:
-            here = ipaddress.ip_address(host).is_loopback
-        except ValueError:
-            here = host in ("localhost", socket.gethostname(), socket.gethostname() + ".local")
-        if here:  # the server already plays on this computer itself
+            info = json.loads(session.send_and_read_finish(result).get_data())
+            here = info["machine"] == this_machine() if "machine" in info else info["name"] == socket.gethostname()
+        except (GLib.Error, ValueError, KeyError, TypeError):
+            GLib.timeout_add_seconds(3, self._ask, serial)
+            return
+        if serial != self.serial or here:
             return
         if not ENGINE:
             return self._explain("This copy of the desktop app has no audio part. Install the .deb from Settings.")
-        self.base = base
         self._spawn()
 
     def _explain(self, text=""):
