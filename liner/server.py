@@ -9,11 +9,13 @@ import logging
 import os
 import socket
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import __version__, receiver
+from . import __version__, receiver, transfer
 from .art import ArtStore
 from .connections import connections, making, related, who
 from .db import Database
@@ -242,6 +244,8 @@ class App:
         r.add_get("/ws", self.websocket)
         r.add_get("/api/tracks/{id}/spectrum", self._spectrum)
         r.add_get("/art/{key}", self._art)
+        r.add_get("/api/metadata/export", self._export)
+        r.add_post("/api/metadata/import", self._import)
         r.add_get("/download/liner-desktop.deb", self._deb)
         r.add_get("/", self._index)
         r.add_get("/display", self._display)
@@ -255,7 +259,8 @@ class App:
         origin = request.headers.get("Origin")
         if origin and origin.split("://", 1)[-1] != request.host:
             raise web.HTTPForbidden(text="Cross-site requests are not allowed.")
-        if request.method == "POST" and request.content_type != "application/json":
+        kind = "application/zip" if request.path == "/api/metadata/import" else "application/json"
+        if request.method == "POST" and request.content_type != kind:
             raise web.HTTPUnsupportedMediaType(text="Send JSON.")
         resp = await handler(request)
         if not resp.prepared:
@@ -385,6 +390,40 @@ class App:
         if w and w["pending"] and self.db.get("online", True):
             self.enricher.look_up(ref)
         return w
+
+    async def _export(self, request):
+        """Everything that was looked up, as one file for another server."""
+        with tempfile.NamedTemporaryFile(dir=self.art.root.parent, prefix="export-", suffix=".tmp") as f:
+            await asyncio.to_thread(transfer.export, self.db, self.art, Path(f.name))
+            resp = web.StreamResponse(headers={
+                "Content-Type": "application/zip", "Cache-Control": "no-store",
+                "Content-Length": str(os.path.getsize(f.name)), "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": f'attachment; filename="liner-notes-{time.strftime("%Y-%m-%d")}.zip"'})
+            await resp.prepare(request)
+            with open(f.name, "rb") as whole:
+                while chunk := await asyncio.to_thread(whole.read, 1 << 20):
+                    await resp.write(chunk)
+            await resp.write_eof()
+            return resp
+
+    async def _import(self, request):
+        if self.scanner.status["running"]:
+            return web.json_response({"error": "Wait until the scan of your music has finished, then import."}, status=400)
+        with tempfile.NamedTemporaryFile(dir=self.art.root.parent, prefix="import-", suffix=".tmp") as f:
+            size = 0
+            async for chunk in request.content.iter_chunked(1 << 20):
+                size += len(chunk)
+                if size > 20 << 30:
+                    return web.json_response({"error": "That file is too large."}, status=400)
+                await asyncio.to_thread(f.write, chunk)
+            f.flush()
+            try:
+                got = await asyncio.to_thread(transfer.load, self.db, self.art, Path(f.name))
+            except ValueError as e:
+                return web.json_response({"error": str(e)}, status=400)
+        await asyncio.to_thread(self.scanner.reindex)
+        self.enricher.wake()
+        return web.json_response(got)
 
     async def _display(self, _):
         return web.FileResponse(WEB / "display.html")

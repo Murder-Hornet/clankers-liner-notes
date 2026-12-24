@@ -750,6 +750,30 @@ export const toggle = (label, note, value, onchange) => h("label", { class: "tog
   h("span", {}, h("b", {}, label), note && h("small", {}, note)),
   h("input", { type: "checkbox", role: "switch", checked: value, onchange: e => onchange(e.target.checked) }));
 
+function moveSection(d) {
+  const note = h("p", { class: "dim", "aria-live": "polite" });
+  const input = h("input", { type: "file", accept: ".zip,application/zip", hidden: true, onchange: async () => {
+    const file = input.files[0];
+    if (!file) return;
+    note.textContent = "Importing. This can take a few minutes…";
+    pick.disabled = true;
+    let r;
+    try {
+      const got = await fetch("/api/metadata/import", { method: "POST", headers: { "Content-Type": "application/zip" }, body: file });
+      r = await got.json();
+    } catch { r = { error: "The import did not finish. Check the connection and try again." }; }
+    pick.disabled = false;
+    input.value = "";
+    note.textContent = r.error || (!r.albums && !r.artists ? "Nothing new: none of the albums still to be looked up here are in that file."
+      : `Filled in ${count(r.albums, "album")} and ${count(r.artists, "artist")}.${r.left ? ` ${count(r.left, "album")} here ${r.left === 1 ? "is" : "are"} not in that file and will be looked up online.` : ""}`);
+  } });
+  const pick = btn("Import…", () => input.click());
+  return h("section", {}, h("h2", {}, "Move to another server"),
+    h("p", {}, "Take the covers, credits, studios, stories and biographies found so far to another server, so it need not look them up again. There, add your music and let the scan finish, then import the file."),
+    h("div", { class: "row" }, h("a", { class: "btn", href: "/api/metadata/export", download: "" }, "Export"), pick, input), note,
+    d.enrich.done < d.enrich.total && h("p", { class: "dim" }, `${d.enrich.done.toLocaleString()} of ${d.enrich.total.toLocaleString()} albums and artists have been looked up so far. The export holds only those.`));
+}
+
 function contactForm(value) {
   const input = h("input", { type: "text", value, maxlength: "200", placeholder: "Email or web address", "aria-label": "Contact for Wikipedia and MusicBrainz", spellcheck: "false", autocomplete: "off" });
   return h("form", { class: "contact", onsubmit: async e => {
@@ -819,6 +843,7 @@ export async function settings() {
           d.online, v => act("library/settings", { online: v })),
         d.online && d.enrich.done < d.enrich.total && h("p", { class: "dim" }, `Looked up ${d.enrich.done.toLocaleString()} of ${d.enrich.total.toLocaleString()} albums and artists. This runs slowly on purpose, to respect the limits of MusicBrainz and Wikipedia.`),
         d.online && contactForm(d.contact)),
+      moveSection(d),
       receiverSection(draw, d.receiver_auto),
       h("section", {}, h("h2", {}, "On this device"),
         toggle("Show connections as they come up", "A small card when the playing song shares a musician with, or is covered by, something else you own.", pref.card, v => { pref.card = v; })),

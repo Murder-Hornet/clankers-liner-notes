@@ -120,6 +120,11 @@ recordings of a song, bands that share members, and shared players, producers, e
 studios. People are only linked when MusicBrainz or Wikipedia identifies them, never by name
 alone, so gaps are possible. Songs matched on title alone are marked as such.
 
+**Moving to another server**: Settings → *Move to another server* exports everything that was looked
+up, with its pictures, to one file. On the other server, add the music, let the scan finish and
+import the file. Albums are recognised by their files or their track lengths, so folders may
+differ. Playlists, settings and your music are not in the file.
+
 **Lists**: drag a column's edge to resize it, or double-click the edge to reset the page's columns.
 
 ### Albums without proper names
