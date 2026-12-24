@@ -211,6 +211,8 @@ section > h2 { margin-bottom: 14px; }
 .credits .also, .credits .also a { color: var(--ink); font-size: 13px; }
 .crew { margin-top: 18px; }
 .crew h3 { font-size: 14px; font-weight: 650; color: var(--dim); margin-bottom: 8px; }
+.contact { display: grid; gap: 6px; margin-top: 14px; max-width: 620px; }
+.contact input { flex: 1; min-width: 0; }
 .from { margin-top: 18px; }
 .recorded { margin-bottom: 4px; }
 .story { border-top: 1px solid var(--line); }

@@ -750,6 +750,16 @@ export const toggle = (label, note, value, onchange) => h("label", { class: "tog
   h("span", {}, h("b", {}, label), note && h("small", {}, note)),
   h("input", { type: "checkbox", role: "switch", checked: value, onchange: e => onchange(e.target.checked) }));
 
+function contactForm(value) {
+  const input = h("input", { type: "text", value, maxlength: "200", placeholder: "Email or web address", "aria-label": "Contact for Wikipedia and MusicBrainz", spellcheck: "false", autocomplete: "off" });
+  return h("form", { class: "contact", onsubmit: async e => {
+    e.preventDefault();
+    if (await act("library/settings", { contact: input.value })) toast(input.value.trim() ? "Contact saved" : "Contact removed");
+  } }, h("b", {}, "Contact for faster lookups (optional)"),
+  h("small", { class: "dim" }, "Wikipedia answers 20 times as many requests from programs that say how to reach their owner. What you enter is sent with every request to Wikipedia, Wikidata, MusicBrainz and the Cover Art Archive, and anyone who can open these settings can see it. Leave it empty to stay anonymous."),
+  h("div", { class: "row" }, input, h("button", { class: "btn", type: "submit" }, "Save")));
+}
+
 function receiverSection(redraw, auto) {
   const r = store.receiver, out = h("div", {});
   const connect = async host => {
@@ -807,7 +817,8 @@ export async function settings() {
       h("section", {}, h("h2", {}, "Album and artist information"),
         toggle("Look things up online", "Sends artist and album names to MusicBrainz and Wikipedia to fetch covers, credits, studios and biographies.",
           d.online, v => act("library/settings", { online: v })),
-        d.online && d.enrich.done < d.enrich.total && h("p", { class: "dim" }, `Looked up ${d.enrich.done.toLocaleString()} of ${d.enrich.total.toLocaleString()} albums and artists. This runs slowly on purpose, to respect MusicBrainz limits.`)),
+        d.online && d.enrich.done < d.enrich.total && h("p", { class: "dim" }, `Looked up ${d.enrich.done.toLocaleString()} of ${d.enrich.total.toLocaleString()} albums and artists. This runs slowly on purpose, to respect the limits of MusicBrainz and Wikipedia.`),
+        d.online && contactForm(d.contact)),
       receiverSection(draw, d.receiver_auto),
       h("section", {}, h("h2", {}, "On this device"),
         toggle("Show connections as they come up", "A small card when the playing song shares a musician with, or is covered by, something else you own.", pref.card, v => { pref.card = v; })),

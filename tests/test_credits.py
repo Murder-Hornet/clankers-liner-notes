@@ -202,3 +202,17 @@ def test_links_are_identified_with_few_requests():
     assert got["Nickname"]["page"] == "Real Name" and got["Direct"]["person"] and "Nobody" not in got
     assert len(asked) == 3
     assert credits.identities(Web(), ["Direct", "Nickname", "Nobody"], cache) == got and len(asked) == 3
+
+
+def test_wikimedia_sites_share_one_pace_and_contact_is_optional(db):
+    en = Enricher(db, None)
+    slow = en.web._pace("en.wikipedia.org")
+    assert slow == en.web._pace("www.wikidata.org") and 60 / slow[1] < 10
+    for bad in ("nonsense", "a@b", "x@y.com\r\nEvil: 1", "https://a.b/) x", "javascript:alert(1)"):
+        with pytest.raises(ValueError):
+            en.set_contact(bad)
+    en.set_contact(" someone@example.org ")
+    assert Enricher(db, None).web.contact == "someone@example.org"
+    assert 60 / en.web._pace("en.wikipedia.org")[1] < 200
+    en.set_contact("")
+    assert en.web._pace("en.wikipedia.org") == slow

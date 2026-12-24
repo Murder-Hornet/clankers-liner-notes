@@ -42,24 +42,36 @@ class Offline(Exception):
 class Web:
     """HTTP with per-host pacing and retry on overload."""
 
-    PACE = {"musicbrainz.org": 1.1, "en.wikipedia.org": 1.0, "www.wikidata.org": 1.0}
+    # Wikimedia allows anonymous programs 10 requests a minute over all its sites together,
+    # and 200 to those that say how to reach whoever runs them.
+    WIKI = 6.3
+    WIKI_KNOWN = 0.4
 
     def __init__(self, stop: threading.Event):
         self._next: dict[str, float] = {}
         self._lock = threading.Lock()
         self.stop = stop
+        self.contact = ""
+
+    def _pace(self, host: str) -> tuple[str, float]:
+        if host == "musicbrainz.org":
+            return host, 1.1
+        if host.endswith((".wikipedia.org", ".wikidata.org")):
+            return "wikimedia", self.WIKI_KNOWN if self.contact else self.WIKI
+        return host, 0.25
 
     def get(self, url: str, binary=False):
-        host = urllib.parse.urlsplit(url).hostname
+        host, pace = self._pace(urllib.parse.urlsplit(url).hostname)
+        agent = UA[:-1] + f"; {self.contact})" if self.contact else UA
         for attempt in range(8):
             with self._lock:  # reserve a slot, so threads share one pace
                 now = time.monotonic()
                 slot = max(now, self._next.get(host, 0))
-                self._next[host] = slot + self.PACE.get(host, 0.25)
+                self._next[host] = slot + pace
             if slot > now and self.stop.wait(slot - now):
                 raise Offline
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                req = urllib.request.Request(url, headers={"User-Agent": agent})
                 with urllib.request.urlopen(req, timeout=30) as r:
                     data = r.read(40_000_000)
                 return data if binary else json.loads(data)
@@ -100,6 +112,7 @@ class Enricher:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self.web = Web(self._stop)
+        self.web.contact = db.get("contact", "") if db else ""
         self._thread = None
         self._offline_until = 0.0
         self._known: dict = {}  # what links in album articles turned out to be
@@ -134,6 +147,15 @@ class Enricher:
             return self.db.one(f"SELECT count(*) AS total, count(enrich_state) AS done FROM {table}")
         a, b = count("albums"), count("artists")
         return {"done": a["done"] + b["done"], "total": a["total"] + b["total"]}
+
+    def set_contact(self, text: str):
+        """An address the listener chose to give to the sites that are asked, or nothing."""
+        text = text.strip()
+        if text and not re.fullmatch(r"[^\s@()<>;]{1,64}@[A-Za-z0-9.-]{1,120}\.[A-Za-z]{2,24}|https?://[!-'*-:=?-~]{4,180}", text):
+            raise ValueError("Enter an email address or a web address starting with https://.")
+        self.db.set("contact", text)
+        self.web.contact = text
+        self.wake()
 
     def refresh(self, kind: str, ref: int):
         table = {"album": "albums", "artist": "artists"}[kind]

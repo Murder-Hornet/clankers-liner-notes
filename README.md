@@ -104,7 +104,9 @@ Play and Shuffle there use everything that matches, up to 1,000 songs.
 
 **Online information** comes from MusicBrainz (credits, studios, band members, songwriters, release
 dates) and Wikipedia (biographies, personnel, recording details, album articles). Only artist names, album titles and public IDs are sent.
-MusicBrainz allows one request a second, so a large library takes hours the first time; whatever is
+MusicBrainz allows one request a second and Wikipedia ten a minute, so a large library takes hours
+the first time. Giving a contact address in Settings, which is optional and is sent to those sites,
+raises the Wikipedia limit to 200; whatever is
 playing goes first. You can turn this off in Settings.
 
 **Who made it** on an album's page lists its studios, producers, engineers, session musicians and

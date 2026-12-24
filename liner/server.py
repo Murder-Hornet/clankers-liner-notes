@@ -299,6 +299,7 @@ class App:
         return {"roots": self.db.all("SELECT * FROM roots ORDER BY path"),
                 "counts": self.library.counts(), "scan": self.scanner.status,
                 "enrich": self.enricher.progress(), "online": self.db.get("online", True),
+                "contact": self.db.get("contact", ""),
                 "receiver_auto": self.receiver.auto,
                 "display": self.db.get("display_background", BACKGROUNDS[0]),
                 "desktop_package": self._deb_path() is not None,
@@ -308,6 +309,8 @@ class App:
         if "online" in b:
             self.db.set("online", bool(b["online"]))
             self.enricher.wake()
+        if "contact" in b:
+            self.enricher.set_contact(str(b["contact"]))
         if "display" in b:
             if b["display"] not in BACKGROUNDS:
                 raise ValueError("Unknown background.")
