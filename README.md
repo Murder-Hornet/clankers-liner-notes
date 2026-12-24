@@ -89,7 +89,8 @@ To try it without installing anything: `uv run liner`.
 
 **Linux desktop app:** download the `.deb` from Settings → Other devices, on any computer on the
 network, and install it with `sudo apt install ./liner-desktop.deb`. It finds the server by itself,
-or takes an address. Media keys and the desktop's sound applet control the server. On other
+or takes an address. When your server has a newer version of the app, the app says so and shows how to
+update. Media keys and the desktop's sound applet control the server. On other
 distributions, run `desktop/liner-desktop` from a checkout and install PyGObject, GTK 3 and
 WebKitGTK 4.1, plus NumPy, python-soundfile, Jeepney and libopus to play on that computer.
 

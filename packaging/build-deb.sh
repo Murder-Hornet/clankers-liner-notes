@@ -10,10 +10,15 @@ install -Dm755 desktop/liner-desktop "$root/usr/bin/liner-desktop"
 install -Dm644 desktop/liner-desktop.desktop "$root/usr/share/applications/liner-desktop.desktop"
 install -Dm644 liner/web/icon.svg "$root/usr/share/icons/hicolor/scalable/apps/liner-desktop.svg"
 install -Dm644 liner/web/icon-192.png "$root/usr/share/icons/hicolor/192x192/apps/liner-desktop.png"
-for f in __init__ alsa ape dsd engine parts reserve speaker stream; do
+modules="alsa ape dsd engine parts reserve speaker stream"
+for f in __init__ $modules; do
     install -Dm644 "liner/$f.py" "$root/usr/lib/liner-desktop/liner/$f.py"
 done
 mkdir -p "$root/DEBIAN" dist
+# The app compares this with what its server offers. The version number itself is left out of the
+# checksum, so a release that only changes the server does not ask anyone to update.
+build=$( (cat desktop/liner-desktop; for f in $modules; do cat "liner/$f.py"; done) | sha256sum | cut -c1-16)
+printf '{"version": "%s", "build": "%s"}\n' "$version" "$build" > "$root/usr/lib/liner-desktop/package.json"
 cat > "$root/DEBIAN/control" <<EOF
 Package: liner-desktop
 Version: $version
@@ -29,3 +34,4 @@ Description: Desktop client for the Clanker's Liner Notes music server
  computer: lossless, or compressed for slow connections.
 EOF
 dpkg-deb --root-owner-group --build "$root" dist/liner-desktop.deb
+cp "$root/usr/lib/liner-desktop/package.json" dist/liner-desktop.json

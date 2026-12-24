@@ -503,3 +503,12 @@ dialog > header { display: flex; align-items: center; justify-content: space-bet
 .rx input.short { width: 100px; flex: none; }
 .rx label b, .rx label small { display: block; }
 @media (max-width: 560px) { .toggle.choice { flex-wrap: wrap; } .toggle.choice > span, .toggle.choice > select { flex: 1 1 100%; } }
+.update { position: relative; display: grid; gap: 4px; justify-items: start; margin: 10px 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--raise2); flex: none; }
+.update small { color: var(--dim); }
+.update .btn { margin-top: 6px; background: var(--bg); }
+.update .ib { position: absolute; top: 2px; right: 2px; }
+body > .update { position: fixed; z-index: 20; left: 12px; bottom: calc(var(--bar) + 16px); width: 270px; margin: 0; box-shadow: var(--shadow); }
+@media (max-width: 799px) { body > .update { bottom: calc(var(--bar) + 74px + var(--safe-b)); } }
+.steps { list-style: decimal; padding-left: 1.4em; display: grid; gap: 18px; }
+.steps li > * + * { margin-top: 8px; }
+.command { display: block; padding: 10px 12px; border-radius: var(--r); background: var(--bg); overflow-wrap: anywhere; user-select: all; }

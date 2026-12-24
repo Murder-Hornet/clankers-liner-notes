@@ -327,3 +327,15 @@ def test_the_card_says_what_someone_did_on_the_other_album(app):
     assert connections(db, one)["headline"]["text"] == "Tony also produced Second"
     db.conn.execute("INSERT INTO credits VALUES (?,'t','Tony','bass','performer')", (other,))
     assert connections(db, one)["headline"]["text"] == "Tony also plays on Second"
+
+
+def test_the_offered_desktop_app_is_described(app, tmp_path, monkeypatch):
+    """The app compares this with itself to know when it is out of date."""
+    deb = tmp_path / "liner-desktop.deb"
+    monkeypatch.setattr(app, "_deb_path", lambda: deb if deb.exists() else None)
+    assert app._offer() is None and app._deb_name() == "liner-desktop.deb"
+    deb.write_bytes(b"x")
+    assert app._offer() is None  # built before it was described
+    deb.with_suffix(".json").write_text('{"version": "9.8.7", "build": "abc"}')
+    assert app._offer() == {"version": "9.8.7", "build": "abc"}
+    assert app._deb_name() == "liner-desktop_9.8.7_all.deb"

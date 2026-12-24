@@ -46,6 +46,10 @@ def built():
 
 BUILT = 0
 BUILT = built()
+try:  # written by packaging/build-deb.sh; a checkout has none and is never reminded to update
+    PACKAGE = json.loads(Path("/usr/lib/liner-desktop/package.json").read_text())
+except (OSError, ValueError):
+    PACKAGE = {}
 COMMANDS = {"device", "play", "upcoming", "pause", "resume", "seek", "stop", "devices"}
 ALONE_SECONDS = 40  # how long music goes on without word from the server; it gives up on us at 45
 
@@ -657,11 +661,13 @@ class App(Gtk.Application):
     renew = False  # start again after quitting
 
     def _tell(self):
-        """Let the page explain why this computer is not on offer."""
+        """Let the page know which app this is, and explain why this computer is not on offer."""
         if getattr(self, "web", None):
             why = self.speaker.problem if self.config.get("share", True) else \
                 "Turned off. Choose “Allow playing on this computer” in the app’s menu to use it."
-            self.web.evaluate_javascript(f"window.speakerProblem = {json.dumps(why)}", -1, None, None, None, None)
+            self.web.evaluate_javascript(f"window.speakerProblem = {json.dumps(why)}; "
+                                         f"window.desktopApp = {json.dumps(PACKAGE)}; "
+                                         "dispatchEvent(new Event('desktopapp'))", -1, None, None, None, None)
 
     def _share(self, action, _):
         on = not action.get_state().unpack()

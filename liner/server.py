@@ -156,7 +156,7 @@ class App:
         try:
             await ws.send_str(json.dumps({
                 "hello": {"version": __version__, "name": socket.gethostname(),
-                          "address": f"http://{lan_address()}:{self.port}"},
+                          "address": f"http://{lan_address()}:{self.port}", "desktop": self._offer()},
                 "display": self.db.get("display_background", BACKGROUNDS[0]),
                 "player": await asyncio.to_thread(self.player.snapshot),
                 "scan": self.scanner.status, "receiver": self.receiver.snapshot()}))
@@ -559,7 +559,21 @@ class App:
             raise web.HTTPNotFound
         return web.FileResponse(p, headers={
             "Content-Type": "application/vnd.debian.binary-package",
-            "Content-Disposition": 'attachment; filename="liner-desktop.deb"'})
+            "Cache-Control": "no-cache",
+            "Content-Disposition": f'attachment; filename="{self._deb_name()}"'})
+
+    def _offer(self) -> dict | None:
+        """The desktop app this server hands out: its version, and a checksum of its code."""
+        p = self._deb_path()
+        try:
+            offer = json.loads(p.with_suffix(".json").read_text()) if p else None
+            return {"version": str(offer["version"]), "build": str(offer["build"])} if offer else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _deb_name(self) -> str:
+        offer = self._offer()
+        return f"liner-desktop_{offer['version']}_all.deb" if offer else "liner-desktop.deb"
 
 
 class Discovery(asyncio.DatagramProtocol):
