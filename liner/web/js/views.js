@@ -139,7 +139,7 @@ function resizable(el, columns, grips) {
     const last = now.at(-1);
     heads.forEach(x => { grips.get(x.key).hidden = x === last; });
   };
-  el.fit = () => { if (widthsKey() === page) show(saved()); };
+  el.fit = () => { if (el.clientWidth && widthsKey() === page) show(saved()); };
   new ResizeObserver(el.fit).observe(el);
   const others = () => document.querySelectorAll(".list").forEach(x => x.fit?.());
   // Moving an edge takes from the column on its other side, so the table never outgrows the page.

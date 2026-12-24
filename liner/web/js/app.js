@@ -11,36 +11,71 @@ const routes = [
   [/^\/(?:person|studio)\/(?<id>\d+)$/, views.maker],
   [/^\/search$/, views.search], [/^\/settings$/, views.settings],
 ];
-const scrolls = new Map();
-let seq = 0, here = null;
+
+// Every page visited gets a number, kept in the browser's history. The pages behind this one are
+// put aside whole, so going back shows them as they were: sorting, loaded rows and position.
+const KEPT = 8, kept = new Map();
+let seq = 0, at = null, shown = null;
+
+function putAside() {
+  if (!shown) return;
+  kept.delete(shown.n);
+  kept.set(shown.n, { ...shown, nodes: [...main.childNodes], top: main.scrollTop, focus: main.contains(document.activeElement) && document.activeElement });
+  [...kept.values()].slice(0, -KEPT).forEach(k => { k.nodes = null; });
+}
+/** Kept pages whose contents have changed are fetched again when returned to. */
+const outdated = (test = () => true) => kept.forEach(k => { if (test(k.url)) k.nodes = null; });
+
+function backButton() {
+  const { n, from } = history.state;
+  if (!n) return;
+  const label = from ? `Back to ${from}` : "Back", head = main.querySelector(":scope > .top");
+  const b = h("button", { type: "button", class: head ? "ib" : "backto", "aria-label": label, title: label, onclick: () => history.back() },
+    icon("back"), !head && h("span", {}, from || "Back"));
+  if (head) head.prepend(h("div", { class: "titled" }, b, head.querySelector("h1"))); else main.prepend(b);
+}
 
 async function render({ keep } = {}) {
-  const url = location.hash.slice(1) || "/", [path, query] = url.split("?");
   const mine = ++seq;
-  if (here && here !== url) scrolls.set(here, main.scrollTop);
-  let body;
-  const r = routes.find(([re]) => re.test(path));
-  try {
-    body = r ? await r[1](path.match(r[0]).groups || {}, new URLSearchParams(query))
-      : h("p", { class: "empty" }, "That page does not exist.");
-  } catch (e) {
-    body = h("div", { class: "empty" }, h("p", {}, e.message), h("button", { type: "button", class: "btn", onclick: () => render() }, "Try again"));
+  let { n } = history.state || {};
+  if (n == null) { // a page not visited before: whatever was ahead of it is gone
+    n = at == null ? 0 : at + 1;
+    kept.forEach((_, k) => { if (k >= n) kept.delete(k); });
+    history.replaceState({ ...history.state, n, from: shown?.n === n - 1 ? main.querySelector("h1")?.textContent : null }, "");
   }
-  if (mine !== seq) return;
-  const top = keep ? main.scrollTop : back ? scrolls.get(url) || 0 : 0;
-  fill(main, ...[body].flat(Infinity).filter(Boolean));
-  main.scrollTop = top;
-  back = false;
-  here = url;
+  at = n;
+  if (!keep && shown?.n === n) return;
+  const url = location.hash.slice(1) || "/", [path, query] = url.split("?"), old = keep ? null : kept.get(n);
+  if (old?.nodes) {
+    putAside();
+    main.replaceChildren(...old.nodes);
+    main.scrollTop = old.top;
+    if (old.focus) old.focus.focus({ preventScroll: true });
+    kept.delete(n);
+  } else {
+    let body;
+    const r = routes.find(([re]) => re.test(path));
+    try {
+      body = r ? await r[1](path.match(r[0]).groups || {}, new URLSearchParams(query))
+        : h("p", { class: "empty" }, "That page does not exist.");
+    } catch (e) {
+      body = h("div", { class: "empty" }, h("p", {}, e.message), h("button", { type: "button", class: "btn", onclick: () => render({ keep: true }) }, "Try again"));
+    }
+    if (mine !== seq) return;
+    const top = keep ? main.scrollTop : old?.top || 0;
+    if (!keep) putAside();
+    fill(main, ...[body].flat(Infinity).filter(Boolean));
+    backButton();
+    main.scrollTop = top;
+  }
+  shown = { n, url };
   views.markPlaying();
   const section = "/" + path.split("/")[1].replace(/^(album|artist|playlist)$/, "$1s");
   document.querySelectorAll("#nav a:not(.brand), #tabs a").forEach(a => {
-    const at = a.getAttribute("href").slice(1);
-    if (at === section || at === path) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    const to = a.getAttribute("href").slice(1);
+    if (to === section || to === path) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   });
 }
-let back = false;
-addEventListener("popstate", () => { back = true; setTimeout(() => { back = false; }, 300); });
 addEventListener("hashchange", () => render());
 
 const item = (href, name, label) => h("a", { href: `#${href}` }, icon(name), h("span", {}, label));
@@ -63,7 +98,7 @@ async function drawLists() {
 initPlayer();
 render();
 drawLists();
-on("playlists", () => { drawLists(); if (/^#\/playlist/.test(location.hash)) render({ keep: true }); });
+on("playlists", () => { drawLists(); outdated(url => url.startsWith("/playlist")); if (/^#\/playlist/.test(location.hash)) render({ keep: true }); });
 on("online", () => document.body.classList.toggle("offline", !store.online));
 
 // Refresh the visible page when its data changes behind it.
@@ -71,8 +106,9 @@ let wasRunning = false, timer;
 const soon = ms => { clearTimeout(timer); timer = setTimeout(() => render({ keep: true }), ms); };
 on("scan", () => {
   const running = store.scan.running;
+  if (wasRunning && !running) outdated();
   if (wasRunning && !running && !/^#\/(settings|search)/.test(location.hash)) soon(100);
   wasRunning = running;
 });
-on("enriched", e => { if (location.hash === `#/${e.kind}/${e.id}`) soon(300);
+on("enriched", e => { outdated(url => url === `/${e.kind}/${e.id}`); if (location.hash === `#/${e.kind}/${e.id}`) soon(300);
   views.refreshRelated(e); });

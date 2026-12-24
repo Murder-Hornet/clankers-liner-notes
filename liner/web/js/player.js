@@ -241,7 +241,7 @@ export function openSheet() {
   closePanel();
   hideCard();
   $("sheet").hidden = false;
-  history.pushState({ overlay: true }, "");
+  history.pushState({ ...history.state, overlay: true }, "");
   $("sheet").querySelector("button").focus({ preventScroll: true });
 }
 function closeSheet() { if (!$("sheet").hidden) history.back(); }
@@ -252,8 +252,8 @@ let tab = null;
 export function openPanel(which) {
   const el = $("panel");
   if (tab === which && wideScreen.matches && $("sheet").hidden) return closePanel();
-  if (!tab && !wideScreen.matches) history.pushState({ overlay: true }, "");
-  else if (!tab && !$("sheet").hidden) history.pushState({ overlay: true }, "");
+  if (!tab && !wideScreen.matches) history.pushState({ ...history.state, overlay: true }, "");
+  else if (!tab && !$("sheet").hidden) history.pushState({ ...history.state, overlay: true }, "");
   tab = which;
   el.hidden = false;
   document.body.classList.add("panel-open");
