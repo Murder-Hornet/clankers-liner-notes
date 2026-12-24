@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 
+from . import songs
 from .db import Database, norm_artist
 
 _ALBUM = """SELECT al.id, al.title, al.cover, coalesce(al.original_date, al.date) AS date,
@@ -25,7 +26,7 @@ def connections(db: Database, track_id: int) -> dict:
         return {"versions": [], "members": [], "players": [], "elsewhere": [], "recorded_by": [],
                 "credits": [], "writers": [], "crew": [], "making": {}, "is_cover": False, "count": 0, "headline": None}
     mine = {t["artist_id"], t["owner_id"]}
-    versions = _versions(db, t, mine)
+    versions = songs.versions(db, "t.id=?", (track_id,), {t["artist_id"]}, 40)
     members, elsewhere = _members(db, t, mine)
     shown = {m["artist_id"] for m in members}
     players = _players(db, t, mine | shown)
@@ -42,24 +43,6 @@ def connections(db: Database, track_id: int) -> dict:
            "writers": writers, "is_cover": bool(t["is_cover"]), "crew": crew, "making": making(db, track_id),
            "count": len(versions) + len(members) + len(players) + len(crew)}
     out["headline"] = _headline(t, out)
-    return out
-
-
-def _versions(db: Database, t: dict, mine: set) -> list[dict]:
-    rows = db.all("""SELECT t.id, t.title, t.artist, t.artist_id, t.duration, t.work_id, t.is_cover,
-        al.id AS album_id, al.title AS album, al.cover, coalesce(al.original_date, al.date) AS date
-        FROM tracks t JOIN albums al ON al.id=t.album_id
-        WHERE t.missing=0 AND t.id<>? AND t.artist_id<>?
-          AND ((? IS NOT NULL AND t.work_id=?) OR t.norm=?)
-        ORDER BY t.work_id IS NULL, date LIMIT 40""",
-                  t["id"], t["artist_id"], t["work_id"], t["work_id"], t["norm"])
-    out = []
-    for r in rows:
-        same_work = t["work_id"] and r["work_id"] == t["work_id"]
-        if not same_work and t["work_id"] and r["work_id"]:
-            continue  # known to be a different song with the same name
-        r["confirmed"] = bool(same_work)
-        out.append(r)
     return out
 
 
@@ -133,7 +116,7 @@ def _players(db: Database, t: dict, exclude: set) -> list[dict]:
 
 
 def _recorded_by(db: Database, t: dict, versions: list[dict]) -> list[dict]:
-    have = {v["artist_id"] for v in versions if v["confirmed"]} | {t["artist_id"]}
+    have = {v["artist_id"] for v in versions} | {t["artist_id"]}
     names = {r["norm"] for r in db.all(
         f"SELECT norm FROM artists WHERE id IN ({_marks(have)})", *have)}
     return [{"artist": v["artist"], "year": v["year"]}
@@ -143,9 +126,8 @@ def _recorded_by(db: Database, t: dict, versions: list[dict]) -> list[dict]:
 
 def _headline(t: dict, c: dict) -> dict | None:
     """One line for the pop-up card: the most interesting thing we know."""
-    confirmed = [v for v in c["versions"] if v["confirmed"]]
-    if confirmed:
-        v = confirmed[0]
+    if c["versions"]:
+        v = c["versions"][0]
         return {"text": f"{v['artist']} also recorded this song", "cover": v["cover"],
                 "sub": v["album"], "album_id": v["album_id"]}
     if c["members"]:
@@ -170,10 +152,6 @@ def _headline(t: dict, c: dict) -> dict | None:
         text = (f"{a['title']} was made at {p['name']} too" if p["kind"] == "studio"
                 else f"{p['name']} also worked on {a['title']}")
         return {"text": text, "cover": a["cover"], "sub": a["artist"], "album_id": a["id"]}
-    if c["versions"]:
-        v = c["versions"][0]
-        return {"text": f"{v['artist']} has a song with this title", "cover": v["cover"],
-                "sub": v["album"], "album_id": v["album_id"]}
     return None
 
 
@@ -260,15 +238,10 @@ def related(db: Database, album: int | None = None, artist: int | None = None) -
         mine = {artist}
     mine.discard(None)
     where = "t.album_id=?" if album is not None else "t.artist_id=?"
-    songs = db.all(f"""SELECT DISTINCT o.id, o.title, o.artist, o.artist_id, o.is_cover, t.title AS mine, t.is_cover AS cover_here,
-          al.id AS album_id, al.title AS album, al.cover, coalesce(al.original_date, al.date) AS date
-        FROM tracks t JOIN tracks o ON o.work_id=t.work_id AND o.missing=0 AND o.artist_id<>t.artist_id
-        JOIN albums al ON al.id=o.album_id
-        WHERE {where} AND t.missing=0 AND t.work_id IS NOT NULL AND o.artist_id NOT IN ({_marks(mine)})
-        GROUP BY o.id ORDER BY t.title, date LIMIT 60""", album if album is not None else artist, *mine) if mine else []
+    same = songs.versions(db, where, (album if album is not None else artist,), mine, 60) if mine else []
     members, elsewhere = _members(db, {}, mine) if 0 < len(mine) <= 6 else ([], [])
     shown = {m["artist_id"] for m in members}
-    return {"songs": songs, "members": members, "elsewhere": elsewhere,
+    return {"songs": same, "members": members, "elsewhere": elsewhere,
             "people": _shared(db, albums, mine | shown, 24) if mine else []}
 
 

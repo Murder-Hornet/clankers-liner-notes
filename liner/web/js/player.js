@@ -356,7 +356,7 @@ function linksView() {
     empty && h("p", { class: "empty" }, "No connections found yet. Clanker's Liner Notes checks MusicBrainz the first time a song plays, so more can appear in a moment."),
     madeOf(c.making),
     c.versions.length > 0 && h("section", {}, h("h3", {}, "Other recordings of this song"),
-      c.versions.map(v => mini(v, [v.artist, ` · ${v.album}`, !v.confirmed && " · same title, may be a different song"]))),
+      c.versions.map(v => mini(v, [v.artist, ` · ${v.album}`]))),
     c.members.map(m => h("section", {}, h("h3", {}, m.artist), h("p", { class: "dim" }, m.via.map(v => v.roles === "solo" ? `${v.person}’s own records` : `${v.person}${role(v) ? ` (${role(v)})` : ""}`).join("; ")),
       m.albums.map(a => mini(a, [year(a.date)])))),
     c.players.map(p => h("section", {}, h("h3", {}, p.person), h("p", { class: "dim" }, `${p.here.replaceAll(",", ", ").replace(/ {2,}/g, " ")} on this song`),

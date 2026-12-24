@@ -154,8 +154,14 @@ changed. Settings lists any music files that cannot be read.
 **Songs** and **Albums** can be filtered by format, quality, length, genre and year, and sorted by any column.
 Play and Shuffle there use everything that matches, up to 1,000 songs.
 
+**The queue** is shared by everyone. *Play next* puts a song or album right after the current one, *Add to queue* at
+the end, and songs in the queue can be dragged by their handle. Under **Settings → On this device**, choose whether
+picking a song plays it at once, adds it to the queue, or plays it next.
+
 **Online information** comes from MusicBrainz (credits, studios, band members, songwriters, release
-dates) and Wikipedia (biographies, personnel, recording details, album articles). Only artist names, album titles and public IDs are sent.
+dates) and Wikipedia (biographies, personnel, recording details, album articles). Songs whose title another
+artist in the library also uses are looked up on [LRCLIB](https://lrclib.net), to compare their lyrics. Only artist names,
+album and song titles, and public IDs are sent.
 MusicBrainz allows one request a second and Wikipedia ten a minute, so a large library takes hours
 the first time. Giving a contact address in Settings, which is optional and is sent to those sites,
 raises the Wikipedia limit to 200; whatever is
@@ -170,7 +176,9 @@ add later; it needs only internet access, no account and no AI service.
 **Connections** links the playing song, an album or an artist to the rest of your library: other
 recordings of a song, bands that share members, and shared players, producers, engineers and
 studios. People are only linked when MusicBrainz or Wikipedia identifies them, never by name
-alone, so gaps are possible. Songs matched on title alone are marked as such.
+alone, so gaps are possible. A shared title does not make two songs the same: they are linked when MusicBrainz
+lists them as one work, or when their songwriters or lyrics agree, and not when the lyrics clearly differ. Lyrics
+come from the files or LRCLIB, and only a numeric fingerprint of them is kept.
 
 **Moving to another server**: Settings → *Move to another server* exports everything that was looked
 up, with its pictures, to one file. On the other server, add the music, let the scan finish and

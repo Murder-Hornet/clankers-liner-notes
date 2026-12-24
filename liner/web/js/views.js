@@ -31,6 +31,12 @@ export async function addToPlaylist(body, what) {
 const queueIt = async (body, next, what) => {
   if (await act("queue/add", { ...body, next })) toast(next ? `${what} plays next` : `Added ${what} to the queue`);
 };
+/** Choosing a song does what this device is set to: play it, or put it in the queue. */
+const choose = (t, play) => pref.click === "play" ? play() : t.missing || queueIt({ tracks: [t.id] }, pref.click === "next", `“${t.title}”`);
+/** The end of a song's row: Play next at hand, everything else in the menu. */
+const rowEnd = (t, play, extra) => [
+  iconBtn("upnext", `Play ${t.title} next`, () => queueIt({ tracks: [t.id] }, true, `“${t.title}”`), "nextup"),
+  iconBtn("more", `More for ${t.title}`, e => itemMenu(e.currentTarget, { tracks: [t.id] }, `“${t.title}”`, [pref.click !== "play" && !t.missing && ["Play now", play], ...extra]))];
 export const itemMenu = (from, body, what, extra = []) => menu(from, [
   ["Play next", () => queueIt(body, true, what)],
   ["Add to queue", () => queueIt(body, false, what)],
@@ -132,7 +138,7 @@ function resizable(el, columns, grips) {
   const seen = () => heads.filter(x => x.th.offsetWidth);
   const page = widthsKey();
   const show = widths => {
-    const now = seen(), room = el.clientWidth - 100, want = x => widths[x.key] || x.usual;
+    const now = seen(), room = el.clientWidth - [...el.querySelectorAll("th:is(.pic, .act)")].reduce((n, th) => n + th.offsetWidth, 0), want = x => widths[x.key] || x.usual;
     const total = short => now.reduce((s, x) => s + (x.short === short ? want(x) : 0), 0);
     const tight = Math.min(1, room * .7 / total(true)), rest = (room - total(true) * tight) / total(false);
     now.forEach(x => x.th.style.setProperty("--w", `${(want(x) * (x.short ? tight : rest)).toFixed(1)}px`));
@@ -237,10 +243,9 @@ function sortableTable(columns, items, row, sort = null) {
 export function trackList(tracks, { play, number, cover, album = true, artist = true, extra, sort, more } = {}) {
   const list = h("div", { class: `tracks ${cover ? "covers" : ""}` });
   const row = (t, i) => {
-    const what = `“${t.title}”`;
     const el = h("div", {
       class: `track ${t.missing ? "missing" : ""}`, "data-id": t.id, "data-sort": sort ? t.item_id : null,
-      onclick: e => { if (!e.target.closest("a, button.ib")) play(i); },
+      onclick: e => { if (!e.target.closest("a, button.ib")) choose(t, () => play(i)); },
     },
     sort && grip(),
     cover ? art(t.cover, 160) : h("span", { class: "n" }, number ? t.track ?? "" : i + 1),
@@ -249,7 +254,7 @@ export function trackList(tracks, { play, number, cover, album = true, artist = 
       h("div", { class: "s" }, t.missing ? "File missing · " : null, artist && artistLink(t))),
     album && h("div", { class: "al" }, t.album_id && link(`/album/${t.album_id}`, t.album, "quiet")),
     h("span", { class: "q" }, quality(t)), h("span", { class: "d" }, time(t.duration)),
-    iconBtn("more", `More for ${t.title}`, e => itemMenu(e.currentTarget, { tracks: [t.id] }, what, [
+    h("span", { class: "end" }, rowEnd(t, () => play(i), [
       t.album_id && album && ["Go to album", () => go(`/album/${t.album_id}`)],
       t.artist_id && ["Go to artist", () => go(`/artist/${t.artist_id}`)],
       ...(extra ? extra(t, i) : []),
@@ -277,6 +282,7 @@ const playFrom = tracks => i => {
 const actions = (body, what, extra) => h("div", { class: "row actions" },
   btn("Play", () => act("play", { ...body, shuffle: false }), { ico: "play", cls: "main" }),
   btn("Shuffle", () => act("play", { ...body, shuffle: true }), { ico: "shuffle" }),
+  iconBtn("upnext", "Play next", () => queueIt(body, true, what)), iconBtn("queue", "Add to queue", () => queueIt(body, false, what)),
   iconBtn("more", "More", e => itemMenu(e.currentTarget, body, what, extra)));
 
 function prose(text, url, label = "Wikipedia") {
@@ -646,9 +652,9 @@ export async function songs(_, query) {
     }
     if (mine !== seq) return;
     const play = t => playFrom(tracks)(tracks.indexOf(t));
-    const row = t => h("tr", { class: "song", "data-id": t.id, onclick: e => { if (!e.target.closest("a, .ib")) play(t); } },
+    const row = t => h("tr", { class: "song", "data-id": t.id, onclick: e => { if (!e.target.closest("a, .ib")) choose(t, () => play(t)); } },
       h("td", { class: "pic" }, art(t.cover, 160)), SONG_COLUMNS.map(c => h("td", { class: c[2] }, c[3](t))),
-      h("td", { class: "act" }, iconBtn("more", `More for ${t.title}`, e => itemMenu(e.currentTarget, { tracks: [t.id] }, `“${t.title}”`, [
+      h("td", { class: "act" }, h("span", { class: "end" }, rowEnd(t, () => play(t), [
         t.album_id && ["Go to album", () => go(`/album/${t.album_id}`)], t.artist_id && ["Go to artist", () => go(`/artist/${t.artist_id}`)]]))));
     const list = table(SONG_COLUMNS, tracks, ui.sort(), (key, dir) => ui.set({ sort: key, dir }, key), row);
     list.classList.add("songs");
@@ -706,6 +712,7 @@ export async function playlist({ id }) {
         p.tracks.length > 0 && [btn("Play", () => act("play", { playlist: p.id, shuffle: false }), { ico: "play", cls: "main" }),
           btn("Shuffle", () => act("play", { playlist: p.id, shuffle: true }), { ico: "shuffle" })],
         iconBtn("more", "More", e => menu(e.currentTarget, [
+          p.tracks.length && ["Play next", () => queueIt({ playlist: p.id }, true, p.name)],
           p.tracks.length && ["Add to queue", () => queueIt({ playlist: p.id }, false, p.name)],
           ["Rename…", async () => {
             const name = await askText("Rename playlist", { label: "Playlist name", value: p.name });
@@ -750,6 +757,8 @@ export async function search(_, q) {
 export const pref = {
   get card() { return localStorage.getItem("card") !== "off"; },
   set card(v) { localStorage.setItem("card", v ? "on" : "off"); },
+  get click() { const v = localStorage.getItem("click"); return v === "queue" || v === "next" ? v : "play"; }, // what choosing a song does
+  set click(v) { localStorage.setItem("click", v); },
 };
 
 export const toggle = (label, note, value, onchange) => h("label", { class: "toggle" },
@@ -845,13 +854,16 @@ export async function settings() {
         s.errors?.length > 0 && h("details", {}, h("summary", {}, count(s.errors.length, "file needs attention", "files need attention")),
           h("ul", { class: "errors" }, s.errors.map(e => h("li", {}, h("span", { class: "path" }, e.path), h("small", {}, e.message)))))),
       h("section", {}, h("h2", {}, "Album and artist information"),
-        toggle("Look things up online", "Sends artist and album names to MusicBrainz and Wikipedia to fetch covers, credits, studios and biographies.",
+        toggle("Look things up online", "Sends artist and album names to MusicBrainz and Wikipedia to fetch covers, credits, studios and biographies. Songs that share a title are also looked up on LRCLIB, to compare their lyrics.",
           d.online, v => act("library/settings", { online: v })),
         d.online && d.enrich.done < d.enrich.total && h("p", { class: "dim" }, `Looked up ${d.enrich.done.toLocaleString()} of ${d.enrich.total.toLocaleString()} albums and artists. This runs slowly on purpose, to respect the limits of MusicBrainz and Wikipedia.`),
         d.online && contactForm(d.contact)),
       moveSection(d),
       receiverSection(draw, d.receiver_auto),
       h("section", {}, h("h2", {}, "On this device"),
+        h("label", { class: "toggle" }, h("span", {}, h("b", {}, "When I choose a song"), h("small", {}, "Applies to songs in lists. The Play buttons always play right away.")),
+          h("select", { onchange: e => { pref.click = e.target.value; } },
+            [["play", "Play it now"], ["queue", "Add it to the queue"], ["next", "Play it next"]].map(([v, l]) => h("option", { value: v, selected: v === pref.click }, l)))),
         toggle("Show connections as they come up", "A small card when the playing song shares a musician with, or is covered by, something else you own.", pref.card, v => { pref.card = v; })),
       h("section", {}, h("h2", {}, "Other devices"),
         h("p", {}, "A spare screen or TV: open ", h("a", { href: "/display", target: "_blank" }, "the now-playing screen"), " in its browser."),

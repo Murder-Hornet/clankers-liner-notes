@@ -24,7 +24,8 @@ ARTIST = ("name", "norm", "mbid", "kind", "begin", "end", "area", "genres", "bio
           "enrich_state", "enriched_at")
 WHO = ("id", "kind", "name", "mbid", "page", "note", "about", "about_url", "image", "begin", "end", "area", "fetched_at")
 TABLES = {"members": ("band_mbid", "band", "person_mbid", "person", "roles", "begin", "end"),
-          "people": ("mbid", "name", "fetched_at"), "works": ("mbid", "title", "writers", "versions", "fetched_at")}
+          "people": ("mbid", "name", "fetched_at"), "works": ("mbid", "title", "writers", "versions", "fetched_at"),
+          "lyrics": ("artist", "song", "print", "source", "fetched_at")}
 KEY = re.compile(r"[0-9a-f]{40}")
 
 
@@ -156,7 +157,7 @@ def _load(db: Database, art: ArtStore, z: zipfile.ZipFile, data: dict) -> dict:
     with db.write() as c:
         for table, names in TABLES.items():
             c.executemany(f"INSERT OR IGNORE INTO {table} ({','.join(names)}) VALUES ({','.join('?' * len(names))})",
-                          [[r.get(n) for n in names] for r in data[table]])
+                          [[r.get(n) for n in names] for r in data.get(table, [])])
     who = {w["id"]: w for w in data["who"]}
     matcher, tracks = _Matcher(data["albums"]), _tracks(db)
     todo = db.all("SELECT * FROM albums WHERE enrich_state IS NULL OR enrich_state<>'done'")

@@ -144,7 +144,7 @@ def test_connections(app):
     db = app.db
     two = db.value("SELECT id FROM tracks WHERE title='Two'")
     c = connections(db, two)
-    assert [v["artist"] for v in c["versions"]] == ["Beta"] and not c["versions"][0]["confirmed"]
+    assert c["versions"] == []  # the same title proves nothing
 
     db.conn.execute("UPDATE artists SET mbid='a' WHERE name='Alpha'")
     db.conn.execute("UPDATE artists SET mbid='b' WHERE name='Beta'")

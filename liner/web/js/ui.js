@@ -39,6 +39,7 @@ const P = {
   playlist: '<path d="M4 6h12M4 11h12M4 16h7M17 12v8M13 16h8"/>',
   search: '<circle cx="10.5" cy="10.5" r="6"/><path d="m15 15 5 5"/>',
   gear: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  upnext: '<path d="M4 11h16M4 16h16M4 21h10M4 3l5 2.75L4 8.500z"/>',
   more: '<path d="M5.5 12h.01M12 12h.01M18.5 12h.01" stroke-width="2.8"/>',
   close: '<path d="m6 6 12 12M18 6 6 18"/>',
   down: '<path d="m6 9.5 6 6 6-6"/>',
@@ -176,14 +177,31 @@ export function sortable(list, onmove) {
   const rows = () => [...list.children].filter(x => x.dataset.sort);
   list.addEventListener("pointerdown", e => {
     const grip = e.target.closest(".grip");
-    if (!grip || e.button) return;
+    if (!grip || e.button || list.dataset.busy) return;
     e.preventDefault();
     const row = grip.closest("[data-sort]"), start = rows().indexOf(row);
-    grip.setPointerCapture(e.pointerId);
     row.classList.add("drag");
+    document.body.classList.add("dragging");
     list.dataset.busy = "1";
     const scroller = list.closest(".scroll") || document.getElementById("main");
-    const move = ev => {
+    // Listening on the window and not capturing the pointer: Firefox drops a capture
+    // as soon as the row moves to another place in the page.
+    const watch = new AbortController(), on = (type, f, capture) => addEventListener(type, f, { signal: watch.signal, capture });
+    const end = () => {
+      watch.abort();
+      row.classList.remove("drag");
+      document.body.classList.remove("dragging");
+      delete list.dataset.busy;
+      // Letting go over a row must not count as clicking it.
+      const stop = ev => { ev.stopPropagation(); ev.preventDefault(); };
+      addEventListener("click", stop, { capture: true, once: true });
+      setTimeout(() => removeEventListener("click", stop, true), 50);
+      const to = rows().indexOf(row);
+      if (to !== start && list.isConnected) onmove(row.dataset.sort, to, rows().map(r => r.dataset.sort));
+    };
+    on("pointermove", ev => {
+      if (ev.pointerId !== e.pointerId) return;
+      if (ev.pointerType === "mouse" && !ev.buttons) return end(); // let go outside the window
       const box = scroller.getBoundingClientRect();
       if (ev.clientY < box.top + 50) scroller.scrollBy(0, -12);
       if (ev.clientY > box.bottom - 50) scroller.scrollBy(0, 12);
@@ -192,18 +210,12 @@ export function sortable(list, onmove) {
         return r !== row && ev.clientY > b.top && ev.clientY < b.bottom;
       });
       if (!over) return;
-      const b = over.getBoundingClientRect();
-      if (ev.clientY < b.top + b.height / 2) over.before(row); else over.after(row);
-    };
-    const end = () => {
-      grip.removeEventListener("pointermove", move);
-      row.classList.remove("drag");
-      delete list.dataset.busy;
-      const to = rows().indexOf(row);
-      if (to !== start) onmove(row.dataset.sort, to, rows().map(r => r.dataset.sort));
-    };
-    grip.addEventListener("pointermove", move);
-    grip.addEventListener("lostpointercapture", end, { once: true });
+      const b = over.getBoundingClientRect(), before = ev.clientY < b.top + b.height / 2;
+      if ((before ? over.previousElementSibling : over.nextElementSibling) === row) return;
+      if (before) over.before(row); else over.after(row);
+    });
+    on("pointerup", ev => { if (ev.pointerId === e.pointerId) end(); });
+    on("pointercancel", ev => { if (ev.pointerId === e.pointerId) end(); });
   });
   list.addEventListener("keydown", e => {
     const grip = e.target.closest(".grip");

@@ -52,6 +52,10 @@ CREATE TABLE IF NOT EXISTS members (
 CREATE INDEX IF NOT EXISTS members_person ON members(person_mbid);
 CREATE TABLE IF NOT EXISTS people (mbid TEXT PRIMARY KEY, name TEXT, fetched_at REAL);
 
+-- Fingerprints of lyrics (never the words), to tell versions of a song from namesakes. See songs.py.
+CREATE TABLE IF NOT EXISTS lyrics (
+  artist TEXT, song TEXT, print TEXT, source TEXT, fetched_at REAL, PRIMARY KEY (artist, song));
+
 -- Performer and production credits per track.
 CREATE TABLE IF NOT EXISTS credits (
   track_id INTEGER, person_mbid TEXT, person TEXT, role TEXT, kind TEXT,

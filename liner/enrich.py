@@ -20,7 +20,7 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-from . import __version__, credits
+from . import __version__, credits, songs
 from .art import ArtStore
 from .db import Database, norm, norm_artist, norm_song
 from .identify import (
@@ -31,7 +31,12 @@ UA = f"Liner/{__version__} (self-hosted music player)"
 MB = "https://musicbrainz.org/ws/2/"
 VARIOUS_MBID = "89ad4ac3-39f7-470e-963a-56509c546377"
 DAY = 86400
-RETRY = {"error": DAY, "nomatch": 30 * DAY}
+RETRY = {"error": DAY, "nomatch": 30 * DAY, "lyrics": 60 * DAY}
+# One song whose title another artist here also uses, and whose words have not been compared yet.
+_NAMESAKES = """SELECT t.id FROM tracks t JOIN artists a ON a.id=t.artist_id
+  LEFT JOIN lyrics l ON l.artist=a.norm AND l.song=t.norm
+  WHERE t.missing=0 AND t.album_id IS NOT NULL AND t.guessed&3=0 AND (l.song IS NULL OR (l.print IS NULL AND l.fetched_at<?))
+    AND EXISTS (SELECT 1 FROM tracks o WHERE o.norm=t.norm AND o.artist_id<>t.artist_id AND o.missing=0) LIMIT 1"""
 MIN_COVER = 500
 
 
@@ -56,13 +61,15 @@ class Web:
     def _pace(self, host: str) -> tuple[str, float]:
         if host == "musicbrainz.org":
             return host, 1.1
+        if host == "lrclib.net":
+            return host, 1.0
         if host.endswith((".wikipedia.org", ".wikidata.org")):
             return "wikimedia", self.WIKI_KNOWN if self.contact else self.WIKI
         return host, 0.25
 
     def get(self, url: str, binary=False):
         host, pace = self._pace(urllib.parse.urlsplit(url).hostname)
-        agent = UA[:-1] + f"; {self.contact})" if self.contact else UA
+        agent = UA[:-1] + f"; {self.contact})" if self.contact and host != "lrclib.net" else UA
         for attempt in range(8):
             with self._lock:  # reserve a slot, so threads share one pace
                 now = time.monotonic()
@@ -115,6 +122,7 @@ class Enricher:
         self.web.contact = db.get("contact", "") if db else ""
         self._thread = None
         self._offline_until = 0.0
+        self._words_until = 0.0
         self._known: dict = {}  # what links in album articles turned out to be
 
     def start(self):
@@ -138,7 +146,7 @@ class Enricher:
         jobs = [("album", t["album_id"]), ("artist", t["owner"])]
         if t["artist_id"] != t["owner"]:
             jobs.append(("artist", t["artist_id"]))
-        jobs += [("versions", track_id), ("bands", t["artist_id"]), ("crew", t["album_id"])]
+        jobs += [("words", track_id), ("versions", track_id), ("bands", t["artist_id"]), ("crew", t["album_id"])]
         self._urgent = deque(jobs)
         self._wake.set()
 
@@ -216,6 +224,11 @@ class Enricher:
                 break
             if kind not in ("album", "artist") or self._due(kind + "s", ref):
                 return kind, ref
+        # Lyrics come from a site of their own that answers quickly, so they need not wait for the albums.
+        if time.monotonic() >= self._words_until:
+            if ref := self.db.value(_NAMESAKES, time.time() - RETRY["lyrics"]):
+                return "lyrics", ref
+            self._words_until = time.monotonic() + 600
         for kind in ("album", "artist"):
             if ref := self._due(kind + "s"):
                 return kind, ref
@@ -687,6 +700,45 @@ class Enricher:
                 self.notify(enriched={"kind": "artist", "id": artist_id})
 
     # -- songs -------------------------------------------------------------
+
+    def _do_words(self, track_id: int):
+        """Settle which namesakes of the playing song really are the same song."""
+        todo = songs.undecided(self.db, track_id)[:12]
+        for ref in todo:
+            if self._stop.is_set() or self._urgent and self._urgent[0][0] == "album":
+                return  # something newer is playing
+            self._do_lyrics(ref)
+        if todo:
+            self.notify(enriched={"kind": "track", "id": track_id})
+
+    def _do_lyrics(self, track_id: int):
+        t = self.db.one("SELECT t.path, t.title, t.artist, t.norm, t.duration, a.norm AS artist_norm, a.name AS artist_name "
+                        "FROM tracks t JOIN artists a ON a.id=t.artist_id WHERE t.id=?", track_id)
+        if not t:
+            return
+        mark, source = songs.fingerprint(songs.own_lyrics(t["path"])), "file"
+        if not mark:
+            source = "lrclib"
+            try:
+                mark = songs.fingerprint(self._find_lyrics(t))
+            except (Offline, OSError, ValueError) as e:
+                if self._stop.is_set():
+                    raise
+                log.info("lyrics paused: %s", e)  # the rest of the lookups carry on
+                self._words_until = time.monotonic() + 1800
+                return
+        with self.db.write() as c:
+            c.execute("INSERT OR REPLACE INTO lyrics VALUES (?,?,?,?,?)", (
+                t["artist_norm"], t["norm"], json.dumps(mark, separators=(",", ":")) if mark else None, source, time.time()))
+
+    def _find_lyrics(self, t: dict) -> str | None:
+        title = re.sub(r"\s*[(\[].*?[)\]]|\s+-\s.*$", "", t["title"]).strip() or t["title"]
+        found = self.web.get("https://lrclib.net/api/search?" + urllib.parse.urlencode(
+            {"track_name": title, "artist_name": t["artist_name"]})) or []
+        fits = [x for x in found if x.get("plainLyrics") and norm_song(x.get("trackName") or "") == t["norm"]
+                and similar(norm_artist(x.get("artistName") or ""), t["artist_norm"]) > 0.8]
+        best = min(fits, key=lambda x: abs((x.get("duration") or 0) - (t["duration"] or 0)), default=None)
+        return best and best["plainLyrics"]
 
     def _do_versions(self, track_id: int):
         w = self.db.one("SELECT w.* FROM works w JOIN tracks t ON t.work_id=w.mbid WHERE t.id=?",
