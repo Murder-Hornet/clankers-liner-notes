@@ -512,3 +512,9 @@ body > .update { position: fixed; z-index: 20; left: 12px; bottom: calc(var(--ba
 .steps { list-style: decimal; padding-left: 1.4em; display: grid; gap: 18px; }
 .steps li > * + * { margin-top: 8px; }
 .command { display: block; padding: 10px 12px; border-radius: var(--r); background: var(--bg); overflow-wrap: anywhere; user-select: all; }
+.tip { position: fixed; z-index: 55; width: 290px; padding: 12px 14px; display: grid; gap: 8px; background: var(--raise2); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); font-size: 13px; pointer-events: none; }
+.tip small { color: var(--dim); }
+.usage { display: grid; grid-template-columns: 1fr auto; gap: 4px 14px; }
+.usage dt { color: var(--dim); }
+.usage dd { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.traffic { margin-top: 20px; display: grid; gap: 8px; }

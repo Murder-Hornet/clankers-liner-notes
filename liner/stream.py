@@ -34,6 +34,39 @@ _BLOCK = struct.Struct("<I")
 _BYTES = {"S16_LE": 2, "S24_3LE": 3, "S32_LE": 4}
 
 
+class Traffic:
+    """How much music goes over the network to whoever is playing it."""
+
+    MOMENT, MINUTE = 5, 60  # seconds that "now" and "lately" look back
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.who = clock, None
+        self.start(None)
+
+    def start(self, who: str | None):
+        self.who, self.total, self.seconds, self.began = who, 0, {}, self.clock()
+
+    def add(self, who: str | None, size: int):
+        if who != self.who:
+            self.start(who)
+        now = int(self.clock())
+        self.total += size
+        self.seconds[now] = self.seconds.get(now, 0) + size
+        while (first := next(iter(self.seconds))) < now - self.MINUTE:
+            del self.seconds[first]
+
+    def report(self, who: str | None) -> dict:
+        """Bits per second, and bytes in all, since the music moved to `who`."""
+        if who != self.who:
+            return {"now": 0, "minute": 0, "total": 0}
+        t, seconds = self.clock(), dict(self.seconds)
+
+        def rate(span):
+            first = int(t) - span + 1  # whole seconds, and the part of this one that has passed
+            return round(8 * sum(n for s, n in seconds.items() if s >= first) / max(1.0, t - max(first, self.began)))
+        return {"now": rate(self.MOMENT), "minute": rate(self.MINUTE), "total": self.total}
+
+
 # -- server side ---------------------------------------------------------------
 
 

@@ -37,8 +37,36 @@ function showSignal() {
       : o.shared ? "The desktop mixer controls the final format and may resample."
         : `${khz(o.rate)}, ${o.bits}-bit${o.exact ? ". The hardware receives exactly what is in the file." : ""}`],
   ].filter(Boolean);
-  dialog("Signal path", h("ol", { class: "signal" }, steps.map(([a, b, c]) => h("li", {}, h("small", {}, a), h("b", {}, b), h("span", { class: "dim" }, c)))));
+  const usage = streaming() && h("section", { class: "traffic" }, h("h3", {}, "Data used"),
+    bandwidth(() => !usage.isConnected), h("small", { class: "dim" }, AHEAD));
+  dialog("Signal path", [h("ol", { class: "signal" }, steps.map(([a, b, c]) => h("li", {}, h("small", {}, a), h("b", {}, b), h("span", { class: "dim" }, c)))), usage]);
 }
+
+// -- how much data streaming uses -------------------------------------------
+
+const speed = bits => bits >= 999500 ? `${(bits / 1e6).toFixed(1)} Mbit/s` : `${Math.round(bits / 1000)} kbit/s`;
+const amount = bytes => bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
+const streaming = () => !!(store.player.stream && store.player.output?.speaker);
+
+/** Live figures. They are only asked for while they are on screen: `gone` says when to stop. */
+function bandwidth(gone) {
+  const now = h("b", {}, "…"), minute = h("b", {}, "…"), total = h("b", {}, "…");
+  const el = h("dl", { class: "usage" }, h("dt", {}, "Right now"), h("dd", {}, now), h("dt", {}, "Average, last minute"), h("dd", {}, minute),
+    h("dt", {}, "Total sent here"), h("dd", {}, total));
+  const tick = async () => {
+    if (gone()) return;
+    try {
+      const u = await api("bandwidth");
+      now.textContent = u.now ? speed(u.now) : "Idle";
+      minute.textContent = speed(u.minute);
+      total.textContent = amount(u.total);
+    } catch { now.textContent = minute.textContent = "Unknown"; }
+    setTimeout(tick, 1000);
+  };
+  setTimeout(tick);
+  return el;
+}
+const AHEAD = "Songs are fetched ahead of time, so data arrives in bursts.";
 
 // -- controls shared by bar and sheet ---------------------------------------
 
@@ -150,10 +178,26 @@ function receiverVolume() {
 }
 
 const signalBadge = () => {
-  const el = h("button", { type: "button", class: "badge", onclick: showSignal });
+  let tip = null, timer;
+  const hide = () => { clearTimeout(timer); tip?.remove(); tip = null; el.removeAttribute("aria-describedby"); };
+  const show = () => {
+    if (tip || !streaming() || !el.isConnected) return;
+    const mine = tip = h("div", { class: "tip", role: "tooltip", id: "usage-tip" }, h("strong", {}, "Streaming from the server"),
+      bandwidth(() => tip !== mine || !el.getClientRects().length), h("small", {}, AHEAD));
+    document.body.append(mine);
+    const b = el.getBoundingClientRect();
+    mine.style.left = `${Math.max(8, Math.min(b.left + b.width / 2 - mine.offsetWidth / 2, innerWidth - mine.offsetWidth - 8))}px`;
+    mine.style.bottom = `${innerHeight - b.top + 6}px`;
+    el.setAttribute("aria-describedby", "usage-tip");
+  };
+  const el = h("button", { type: "button", class: "badge", onclick: () => { hide(); showSignal(); },
+    onpointerenter: e => { if (e.pointerType !== "touch") timer = setTimeout(show, 150); }, onpointerleave: hide,
+    onfocus: () => { if (el.matches(":focus-visible")) show(); }, onblur: hide,
+    onkeydown: e => { if (e.key === "Escape" && tip) { e.stopPropagation(); hide(); } } });
   el.update = () => {
     const x = signal(store.player);
     el.hidden = !x;
+    if (tip && !streaming()) hide();
     if (x) {
       fill(el, h("i", { class: x.good ? "lamp" : "lamp off" }), `${x.brief} · ${x.state}`);
       el.setAttribute("aria-label", `Signal path: ${x.from}, ${x.state}`);

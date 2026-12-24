@@ -121,6 +121,7 @@ class App:
         self._spectra: dict[int, bytes] = {}  # the last few songs
         self._analysing = asyncio.Lock()
         self._cache = StreamCache(data / "stream-cache")
+        self.traffic = stream.Traffic()
         self.db = Database(data / "liner.db")
         self.art = ArtStore(data / "art")
         self.library = Library(self.db)
@@ -280,6 +281,7 @@ class App:
         post("/api/player/volume", lambda b, m: P.set_volume(int(b["percent"])))
 
         get("/api/devices", lambda q, m: P.devices())
+        get("/api/bandwidth", lambda q, m: self.traffic.report(self._listener()))
         post("/api/output", lambda b, m: P.select_output(b["id"]))
         post("/api/output/prefs", lambda b, m: P.set_output_prefs(b["id"], **{
             k: bool(b[k]) for k in ("allow_conversion", "volume_control", "dop") if k in b},
@@ -385,6 +387,14 @@ class App:
             self.db.set("display_background", b["display"])
             self.notify(display=b["display"])
 
+    def _listener(self) -> str | None:
+        """The other computer or phone that is playing, if any."""
+        return (self.db.get("output") or {}).get("speaker")
+
+    def _count(self, who: str | None, size: int):
+        if who and who == self._listener():  # not what a device that has just stopped playing still fetches
+            self.traffic.add(who, size)
+
     async def _stream(self, request):
         """A song for the desktop app that is playing it. See stream.py."""
         try:
@@ -394,6 +404,7 @@ class App:
         path = await asyncio.to_thread(self.db.value, "SELECT path FROM tracks WHERE id=?", track)
         if not path or not os.path.exists(parts.file(path)):
             raise web.HTTPNotFound
+        who = self._listener()
         blocks = stream.send(path, self.player.device_config(), request.query.get("format", "flac"), start)
         step = lambda: next(blocks, None)  # noqa: E731
         resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream", "Cache-Control": "no-store"})
@@ -405,6 +416,7 @@ class App:
             await resp.prepare(request)
             while block is not None:
                 await resp.write(block)
+                self._count(who, len(block))
                 block = await asyncio.to_thread(step)
             await resp.write_eof()
         except (OSError, RuntimeError, ValueError) as e:
@@ -437,8 +449,35 @@ class App:
         if not re.fullmatch(r"[0-9a-f]{40}", key) or not about.exists():
             raise web.HTTPNotFound
         kind = json.loads(about.read_text())["sent"]
-        return web.FileResponse(self._cache.root / key, headers={
-            "Content-Type": StreamCache.TYPES[kind], "Cache-Control": "private, max-age=86400"})
+        try:
+            file = await asyncio.to_thread(open, self._cache.root / key, "rb")
+        except OSError:
+            raise web.HTTPNotFound
+        with file:  # sent by hand, and not as a FileResponse, to count what goes out
+            size, who = os.fstat(file.fileno()).st_size, self._listener()
+            headers = {"Content-Type": StreamCache.TYPES[kind], "Cache-Control": "private, max-age=86400",
+                       "Accept-Ranges": "bytes"}
+            try:
+                asked = request.http_range
+                start, stop, _ = asked.indices(size)
+                if asked.start is not None and start >= stop:
+                    raise ValueError
+            except ValueError:
+                raise web.HTTPRequestRangeNotSatisfiable(headers={"Content-Range": f"bytes */{size}"})
+            partial = asked.start is not None
+            if partial:
+                headers["Content-Range"] = f"bytes {start}-{stop - 1}/{size}"
+            resp = web.StreamResponse(status=206 if partial else 200, headers=headers)
+            resp.content_length = stop - start
+            await resp.prepare(request)
+            if request.method != "HEAD":
+                file.seek(start)
+                while start < stop and (data := await asyncio.to_thread(file.read, min(65536, stop - start))):
+                    await resp.write(data)
+                    self._count(who, len(data))
+                    start += len(data)
+            await resp.write_eof()
+            return resp
 
     async def _spectrum(self, request):
         """See spectrum.py. One song at a time, and the last few are kept."""

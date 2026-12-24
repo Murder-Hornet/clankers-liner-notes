@@ -315,3 +315,54 @@ def test_app_and_server_agree_on_which_computer_this_is():
     wanted = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "this_machine"]
     exec(compile(ast.Module(wanted, []), "liner-desktop", "exec"), names)
     assert names["this_machine"]() == machine()
+
+
+def test_traffic_is_averaged_over_the_right_time():
+    t = [100.0]
+    m = stream.Traffic(lambda: t[0])
+    m.add("a", 1000)
+    assert m.report("a") == {"now": 8000, "minute": 8000, "total": 1000}  # not divided by next to nothing
+    for _ in range(9):
+        t[0] += 1
+        m.add("a", 1000)
+    t[0] += 0.999
+    assert m.report("a")["now"] == pytest.approx(8000, rel=0.01) and m.report("a")["total"] == 10000
+    t[0] = 130.0
+    assert m.report("a") == {"now": 0, "minute": round(80000 / 30), "total": 10000}
+    t[0] = 200.0
+    assert m.report("a") == {"now": 0, "minute": 0, "total": 10000}
+    m.add("a", 1)
+    assert len(m.seconds) == 1  # the past is forgotten
+    assert m.report("b") == {"now": 0, "minute": 0, "total": 0}
+    m.add("b", 5)
+    assert m.report("b")["total"] == 5
+
+
+def test_bandwidth_counts_what_the_player_was_sent(serve):
+    import urllib.error
+    import urllib.request
+    s = serve((noise(48000 * 2, 16), 48000, "PCM_16"))
+
+    def ask(path, method="GET", **h):
+        with urllib.request.urlopen(urllib.request.Request(s.url + path, headers=h, method=method)) as r:
+            return r.status, r.headers, r.read()
+    used = lambda: json.loads(ask("/api/bandwidth")[2])  # noqa: E731
+    url = json.loads(ask(f"/api/tracks/{s.ids[0]}/prepare?format=flac")[2])["url"]
+    whole = ask(url)[2]
+    assert used()["total"] == 0  # the music plays on the server itself
+    s.app.db.set("output", {"id": f"{ME}|x", "name": "x", "speaker": ME, "speaker_name": "x"})
+    assert ask(url)[2] == whole and used()["total"] == len(whole)
+    n = len(whole)
+    for asked, part in ((f"bytes=10-{n * 2}", whole[10:]), ("bytes=5-5", whole[5:6]), ("bytes=-7", whole[-7:]), ("bytes=0-", whole)):
+        status, head, body = ask(url, Range=asked)
+        assert status == 206 and body == part and int(head["Content-Length"]) == len(part)
+        assert head["Content-Range"] == f"bytes {n - len(part) if asked != 'bytes=5-5' else 5}-{5 if asked == 'bytes=5-5' else n - 1}/{n}"
+    with pytest.raises(urllib.error.HTTPError) as e:
+        ask(url, Range=f"bytes={n}-")
+    assert e.value.code == 416
+    before = used()["total"]
+    status, head, body = ask(url, "HEAD")
+    assert body == b"" and int(head["Content-Length"]) == n and used()["total"] == before
+    raw = ask(f"/api/tracks/{s.ids[0]}/stream?format=pcm")[2]
+    u = used()
+    assert u["total"] == before + len(raw) and u["now"] > 0 and u["minute"] > 0

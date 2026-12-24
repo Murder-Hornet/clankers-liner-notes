@@ -162,6 +162,9 @@ cannot play it get MP3 at the same bit rate. Coming songs are fetched early, so 
 network are not heard. If the other computer stays away for 45 seconds, or a phone for 3 minutes, the
 music pauses; it never moves to the server's speakers by itself.
 
+Point at the format display in the player to see how much data is being used: right now, on average over
+the last minute, and in all. On a phone, tap it.
+
 **Away from home**, connect the phone to your own VPN (WireGuard or Tailscale, for example) and open the
 server's address as usual. If a firewall is on, allow port 4680 from the VPN's addresses as well.
 An SSH tunnel works too: `ssh -N -L 4680:127.0.0.1:4680 you@server`, then point the app at `127.0.0.1:4680`.
