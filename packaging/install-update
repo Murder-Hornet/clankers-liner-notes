@@ -1,0 +1,19 @@
+#!/bin/sh
+# Installs a newer desktop app. The app starts this through pkexec, so that the desktop asks for
+# the password. It accepts this one package only, and only if it is newer than what is installed.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+DEBIAN_FRONTEND=noninteractive
+LC_ALL=C.UTF-8
+export PATH DEBIAN_FRONTEND LC_ALL
+[ $# -eq 1 ] || { echo "Usage: install-update FILE" >&2; exit 2; }
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+chmod 755 "$dir"
+deb="$dir/liner-desktop.deb"
+head -c 100000000 < "$1" > "$deb"   # a copy nobody else can change between the check and the installation
+[ "$(dpkg-deb -f "$deb" Package 2>/dev/null)" = liner-desktop ] || { echo "The download is not the desktop app." >&2; exit 3; }
+new=$(dpkg-deb -f "$deb" Version)
+old=$(dpkg-query -W -f '${Version}' liner-desktop 2>/dev/null || echo 0)
+dpkg --compare-versions "$new" gt "$old" || { echo "Version $new is not newer than the installed $old." >&2; exit 4; }
+apt-get install -y -o DPkg::Lock::Timeout=60 "$deb"

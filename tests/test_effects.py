@@ -138,7 +138,26 @@ def test_tube_adds_the_overtones_it_promises():
     assert tones(warmth=80)[1] > -45
     y = run(sine(1000, -12), setup(tube=dict(warmth=80, drive=20)))
     assert abs(y[RATE // 2:].mean()) < 1e-3  # no offset
-    assert abs(level(run(sine(1000, -20), setup(tube=dict(mix=0))), 1000) + 20) < 0.02
+    assert abs(level(run(sine(1000, -20), setup(tube=dict(mix=0, body=0))), 1000) + 20) < 0.02
+
+
+def test_hifi_tubes_stay_subtle_and_true_to_their_kind():
+    tube = fx.EFFECTS["tube"]
+    assert fx.clean_settings("tube", None) == tube["presets"]["300B single-ended"]
+    assert sorted(n for names in tube["groups"].values() for n in names) == sorted(tube["presets"])
+
+    def added(name, db):
+        y = run(sine(1000, db), setup(tube=tube["presets"][name]))
+        return [100 * 10 ** ((level(y, 1000 * n) - level(y, 1000)) / 20) for n in (2, 3)]
+    for group, names in tube["groups"].items():
+        for name in names:
+            second, third = added(name, -12)
+            if "Guitar" in group:
+                assert max(second, third) > 2
+                continue
+            assert 0.1 < max(second, third) < 3.1, name
+            assert (third > 1.5 * second) if "push-pull" in group else (second > 10 * third), name
+            assert max(added(name, -30)) < max(second, third) / 4  # quiet music is cleaner, as on the real thing
 
 
 def test_tube_keeps_overtones_from_folding_back():
@@ -250,7 +269,7 @@ def test_server_keeps_and_shares_the_settings(tmp_path):
             own = await (await save(id="tube", name="  My   amp ", set={"drive": 3})).json()
             assert own["tube"]["My amp"]["drive"] == 3 and (await (await c.get("/api/effects")).json())["own"] == own
             assert (await (await c.get("/api/effects")).json())["now"] == want
-            assert (await save(id="tube", name="Overdriven", set={})).status == 400  # taken by a built-in one
+            assert (await save(id="tube", name="Fully overdriven", set={})).status == 400  # taken by a built-in one
             assert (await save(id="nope", name="x", set={})).status == 400
             assert (await (await save(id="tube", name="My amp", set=None)).json()) == {"tube": {}}
     asyncio.run(go())
@@ -308,7 +327,7 @@ def test_browsers_make_the_same_sound(tmp_path):
         sound.push([1, 2, 3].map(n => { let a = 0, b = 0; x.forEach((v, i) => { const w = 2 * Math.PI * f * n * i / 48000; a += v * Math.cos(w); b += v * Math.sin(w); }); return 20 * Math.log10(2 * Math.hypot(a, b) / x.length + 1e-9); }));
       }
       return JSON.stringify({ curves: curves.map(([id, s]) => m.response(m.filtersOf(id, s), freqs, 48000)), sound,
-        tubes: tubes.map(s => { const f = m.tubeShape(s); return [-3, -0.5, -0.01, 0.2, 1].map(f); }) }); })()""" % json.dumps(
+        overtones: tubes.map(m.overtones), tubes: tubes.map(s => { const f = m.tubeShape(s); return [-3, -0.5, -0.01, 0.2, 1].map(f); }) }); })()""" % json.dumps(
         dict(curves=curves, freqs=freqs, tubes=tubes, tones=tones))
 
     async def go():
@@ -345,6 +364,9 @@ def test_browsers_make_the_same_sound(tmp_path):
     for s, theirs in zip(tubes, got["tubes"]):
         p = np.array(fx.tube_curve(s))
         assert np.allclose(theirs, [fx._lib.fx_shape(x, p.ctypes.data) for x in (-3, -0.5, -0.01, 0.2, 1)], atol=1e-9)
+    for s, theirs in zip(tubes, got["overtones"]):
+        y = run(sine(1000, 20 * np.log10(0.25)), setup(tube={**s, "body": 0, "top": 20000}))
+        assert theirs == pytest.approx([100 * 10 ** ((level(y, 1000 * n) - level(y, 1000)) / 20) for n in (2, 3)], rel=0.03, abs=0.01)
     for (config, f, db), theirs in zip(tones, got["sound"]):
         y = run(sine(f, db, 2), config)
         ours = [level(y, f * n) for n in (1, 2, 3)]

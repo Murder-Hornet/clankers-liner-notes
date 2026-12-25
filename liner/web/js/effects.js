@@ -46,6 +46,13 @@ export function tubeShape(s) {
   return x => x + mix * ((bend(g * x + bias) - rest) * level - x);
 }
 
+/** Second and third harmonic, in percent, that a tube adds to a tone with peaks of -12 dB. */
+export function overtones(s) {
+  const f = tubeShape(s), N = 256, y = Array.from({ length: N }, (_, i) => f(0.25 * Math.sin(2 * Math.PI * i / N)));
+  const size = n => { let a = 0, b = 0; y.forEach((v, i) => { a += v * Math.cos(2 * Math.PI * n * i / N); b += v * Math.sin(2 * Math.PI * n * i / N); }); return Math.hypot(a, b); };
+  return [2, 3].map(n => 100 * size(n) / size(1));
+}
+
 // -- playing in a browser ----------------------------------------------------
 
 const KINDS = { bell: "peaking", lowshelf: "lowshelf", highshelf: "highshelf", lowcut: "highpass", highcut: "lowpass", notch: "notch" };

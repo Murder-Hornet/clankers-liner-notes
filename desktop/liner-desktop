@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -50,6 +51,8 @@ try:  # written by packaging/build-deb.sh; a checkout has none and is never remi
     PACKAGE = json.loads(Path("/usr/lib/liner-desktop/package.json").read_text())
 except (OSError, ValueError):
     PACKAGE = {}
+UPDATER = Path("/usr/lib/liner-desktop/install-update")  # see packaging/install-update
+CAN_UPDATE = bool(PACKAGE and UPDATER.exists() and shutil.which("pkexec"))
 COMMANDS = {"device", "play", "upcoming", "pause", "resume", "seek", "stop", "devices", "effects"}
 ALONE_SECONDS = 40  # how long music goes on without word from the server; it gives up on us at 45
 
@@ -216,9 +219,9 @@ class Speaker:
     """Offers this computer's sound outputs to the server. The engine runs as its own process
     (see liner/speaker.py); this passes messages between it and the server."""
 
-    def __init__(self, ref, on_problem=lambda: None):
+    def __init__(self, ref, on_problem=lambda: None, on_ready=lambda: None):
         self.id = ref
-        self.on_problem = on_problem
+        self.on_problem, self.on_ready = on_problem, on_ready
         self.problem = self.last = ""  # why this computer cannot play, in words for the user
         self.session = Soup.Session()
         self.base = self.ws = self.engine = self.pipe = None
@@ -366,6 +369,7 @@ class Speaker:
                                "devices": self.devices, "effects": self.effects}))
         if self.track:  # it may have changed while we were cut off
             self._send(self.track)
+        self.on_ready()
 
     def _closed(self, ws, serial):
         if ws is self.ws:
@@ -399,6 +403,69 @@ class Speaker:
             if m["cmd"] in ("play", "stop"):
                 self.track = None
             self._command(m)
+
+
+class Updater:
+    """Fetches the desktop app that the server offers, has it installed and starts it. The page
+    can only ask for this to begin: where the file comes from and what is done with it is
+    decided here, and the desktop asks for the password."""
+
+    def __init__(self, app):
+        self.app, self.busy = app, False
+        self.session = Soup.Session()
+
+    def tell(self, phase, message=""):
+        self.app.web.evaluate_javascript(
+            f"dispatchEvent(new CustomEvent('desktopupdate', {{detail: {json.dumps({'phase': phase, 'message': message})}}}))",
+            -1, None, None, None, None)
+
+    def fail(self, message):
+        self.busy = False
+        print("update failed:", message, file=sys.stderr)
+        self.tell("failed", message)
+
+    def begin(self):
+        if self.busy or not CAN_UPDATE or not self.app.base:
+            return
+        self.busy = True
+        self.tell("download")
+        msg = Soup.Message.new("GET", self.app.base + "/download/liner-desktop.deb")
+        self.session.send_and_read_async(msg, GLib.PRIORITY_DEFAULT, None, self._fetched, msg)
+
+    def _fetched(self, session, result, msg):
+        try:
+            data = session.send_and_read_finish(result).get_data() or b""
+            if msg.get_status() != Soup.Status.OK or not data.startswith(b"!<arch>"):
+                return self.fail("The server did not deliver the update.")
+            folder = Path(GLib.get_user_cache_dir()) / "liner-desktop"
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.file = folder / "update.deb"
+            self.file.write_bytes(data)
+            self.tell("install")
+            job = Gio.Subprocess.new(["pkexec", str(UPDATER), str(self.file)],
+                                     Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+        except (GLib.Error, OSError) as e:
+            return self.fail(f"The update could not be downloaded: {getattr(e, 'message', None) or e}")
+        job.communicate_utf8_async(None, None, self._installed)
+
+    def _installed(self, job, result):
+        try:
+            _, text, _ = job.communicate_utf8_finish(result)
+        except GLib.Error as e:
+            text = e.message
+        self.file.unlink(missing_ok=True)
+        code = job.get_exit_status() if job.get_if_exited() else -1
+        if code == 126:  # the password window was closed
+            self.busy = False
+            return self.tell("cancelled")
+        if code == 127:
+            return self.fail("Your desktop could not ask for the password.")
+        if code:
+            lines = [x for x in (text or "").splitlines() if x.strip()]
+            wrong = [x for x in lines if x.startswith("E: ")] or lines[-1:]
+            return self.fail(" ".join(wrong)[:400] or "The installation failed.")
+        self.tell("restart")
+        GLib.timeout_add(700, self.app.restart)
 
 
 class Mpris:
@@ -494,7 +561,7 @@ class App(Gtk.Application):
         if not str(self.config.get("id", "")).isalnum() or len(self.config["id"]) != 16:
             self.config["id"] = secrets.token_hex(8)
             self._save()
-        self.speaker = Speaker(self.config["id"], self._tell)
+        self.speaker = Speaker(self.config["id"], self._tell, lambda: self._ready_to_play())
         self.remote = Remote(lambda: self.mpris.changed(), lambda pos: self.mpris.seeked(pos))
 
     def do_command_line(self, cmd):
@@ -512,9 +579,7 @@ class App(Gtk.Application):
     def do_activate(self):
         if self.window:
             if built() != BUILT:  # a new version was installed while this one was open: switch to it
-                self._save()
-                self.renew = True
-                GLib.timeout_add(300, self.quit)
+                GLib.timeout_add(300, self.restart)
                 return
             self.window.present()
             return
@@ -565,6 +630,10 @@ class App(Gtk.Application):
         manager = WebKit2.WebsiteDataManager(base_data_directory=str(DATA),
                                              base_cache_directory=str(DATA / "cache"))
         self.web = WebKit2.WebView(web_context=WebKit2.WebContext(website_data_manager=manager))
+        self.updater = Updater(self)
+        content = self.web.get_user_content_manager()
+        content.connect("script-message-received::desktop", self._asked)
+        content.register_script_message_handler("desktop")
         # Lets the page tell this computer's outputs from other people's.
         self.web.get_settings().set_user_agent_with_application_details("LinerDesktop", self.config["id"])
         self.web.connect("load-changed", lambda _, e: e == WebKit2.LoadEvent.FINISHED and self._tell())
@@ -661,13 +730,39 @@ class App(Gtk.Application):
 
     renew = False  # start again after quitting
 
+    def _asked(self, _content, message):
+        """The page has one thing to ask of the app."""
+        if message.get_js_value().to_string() == "update":
+            self.updater.begin()
+
+    def restart(self):
+        """Quit and open again, as the version that is now installed. Music that plays on this
+        computer goes on afterwards."""
+        p = self.remote.player
+        if p.get("state") == "playing" and (p.get("output") or {}).get("speaker") == self.config["id"]:
+            self.config["resume"] = time.time()
+        self._save_window()
+        self.renew = True
+        self.quit()
+        return False
+
+    def _ready_to_play(self):
+        """The server knows about this computer's outputs again."""
+        if time.time() - self.config.pop("resume", 0) < 60:
+            def go():
+                if self.remote.player.get("state") == "paused":
+                    self.remote.send("player/play")
+                return False
+            self._save()
+            GLib.timeout_add(1500, go)
+
     def _tell(self):
         """Let the page know which app this is, and explain why this computer is not on offer."""
         if getattr(self, "web", None):
             why = self.speaker.problem if self.config.get("share", True) else \
                 "Turned off. Choose “Allow playing on this computer” in the app’s menu to use it."
             self.web.evaluate_javascript(f"window.speakerProblem = {json.dumps(why)}; "
-                                         f"window.desktopApp = {json.dumps(PACKAGE)}; "
+                                         f"window.desktopApp = {json.dumps({**PACKAGE, 'updates': CAN_UPDATE} if PACKAGE else {})}; "
                                          "dispatchEvent(new Event('desktopapp'))", -1, None, None, None, None)
 
     def _share(self, action, _):

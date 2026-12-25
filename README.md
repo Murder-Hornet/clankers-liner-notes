@@ -99,8 +99,9 @@ To try it without installing anything: `uv run liner`.
 
 **Linux desktop app:** download the `.deb` from Settings → Other devices, on any computer on the
 network, and install it with `sudo apt install ./liner-desktop.deb`. It finds the server by itself,
-or takes an address. When your server has a newer version of the app, the app says so and shows how to
-update. Media keys and the desktop's sound applet control the server. On other
+or takes an address. When your server has a newer version of the app, the app offers to
+update itself: it downloads the new version from your server, your desktop asks for your password, and the app starts again.
+That installs what your server hands out with administrator rights, so only use it with a server you trust. Media keys and the desktop's sound applet control the server. On other
 distributions, run `desktop/liner-desktop` from a checkout and install PyGObject, GTK 3 and
 WebKitGTK 4.1, plus NumPy, python-soundfile, Jeepney and libopus to play on that computer.
 
@@ -137,7 +138,7 @@ Everything above describes playback with effects off, which is how it starts. Un
 | Dynamics expander | For music mastered too loud. Lifts drum hits and moves loud and quiet passages further apart. It cannot restore peaks that were cut off in mastering, but it brings back contrast. | Loud modern master, Crushed, Just the drums |
 | Console EQ | Bass, mid and treble knobs in the manner of a 1970s British mixing desk, with switchable frequencies and a low cut | Warm, Smile, Voices forward |
 | Parametric EQ | Up to 10 bands of six shapes, edited by dragging points on the curve | Loudness, V shape, Small speakers |
-| Tube warmth | The soft distortion of a tube preamp or power amp. The presets are after the character of well-known tubes, not measurements of them. | 12AX7 preamp, 300B single-ended, EL34 push-pull |
+| Tube warmth | The overtones of a tube amplifier: mostly even ones from single-ended designs, odd ones from push-pull. The hi-fi presets stay around or below 1%, up to 3% for the strongest; the page shows how much. Guitar amps are a group of their own. The presets are after the character of well-known tubes, not measurements of them. | 300B single-ended, KT88 push-pull, 12AX7 phono stage |
 | Compressor and limiter | Holds back loud parts and lifts quiet ones | Car stereo, Party, Background music |
 
 - They run in the order shown on the page, in 64-bit arithmetic, and a last limiter keeps peaks from clipping. Changes fade in without a click, and gapless playback stays gapless.

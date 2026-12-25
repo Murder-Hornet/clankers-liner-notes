@@ -1,6 +1,6 @@
 // Every page in the main column.
 import { act, api, current, on, store, setReceiver } from "./api.js";
-import { showUpdate, update } from "./update.js";
+import { startUpdate, update, updateLabel } from "./update.js";
 import { inApp, label, oldApp, playHere, ref } from "./here.js";
 import {
   art, askText, btn, confirm, count, dialog, fill, grip, h, icon, iconBtn, khz, long, menu, quality, sortable, time, toast, year,
@@ -877,7 +877,7 @@ export async function settings() {
         h("p", {}, "Phones and tablets: open this address, then choose “Add to Home screen”."),
         h("p", {}, h("code", {}, location.hostname === "localhost" ? `http://${store.hello?.name}.local:${location.port}` : location.origin)),
         d.desktop_package && [h("p", {}, "Linux computers: install the desktop app. It finds this server by itself and adds media keys."),
-          update() && h("p", {}, `This app ${update().from ? `is version ${update().from}` : "is an older version"}; ${update().to} is available. `, btn("How to update", showUpdate)),
+          update() && h("p", {}, `This app ${update().from ? `is version ${update().from}` : "is an older version"}; ${update().to} is available. `, btn(updateLabel(), startUpdate)),
           h("a", { class: "btn", href: "/download/liner-desktop.deb" }, icon("download"), "Download for Linux (.deb)")]),
       h("p", { class: "dim" }, `Clanker's Liner Notes ${store.hello?.version || ""} on ${store.hello?.name || "this server"}`));
   };

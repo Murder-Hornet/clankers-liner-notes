@@ -6,7 +6,7 @@ import { btn, dialog, h, iconBtn } from "./ui.js";
 
 const WEEK = 7 * 864e5;
 const roomy = matchMedia("(min-width: 1000px)");
-let known = !!window.desktopApp, box = null;
+let known = !!window.desktopApp, box = null, state = null;
 
 const newer = (a, b) => {
   const x = a.split(".").map(Number), y = b.split(".").map(Number);
@@ -21,6 +21,21 @@ export function update() {
   if (!mine) return { to: offer.version }; // from before the app said which version it is
   return mine.build && mine.build !== offer.build && newer(offer.version, mine.version) ? { from: mine.version, to: offer.version } : null;
 }
+
+/** Apps from 1.17 on can do it themselves: fetch, ask for the password, install, start again. */
+const able = () => !!window.desktopApp?.updates && !!window.webkit?.messageHandlers?.desktop;
+export const updateLabel = () => able() ? "Update now" : "How to update";
+
+export function startUpdate() {
+  if (!able()) return showUpdate();
+  if (state && state.phase !== "failed" && state.phase !== "cancelled") return;
+  state = { phase: "download" };
+  draw();
+  window.webkit.messageHandlers.desktop.postMessage("update");
+}
+
+const PHASES = { download: "Downloading the update…", install: "Enter your password in the window that opens. The update is then installed.",
+  restart: "Done. The app is starting again…", cancelled: "Cancelled. Nothing was changed." };
 
 export function showUpdate() {
   const u = update();
@@ -41,12 +56,15 @@ function draw() {
   box?.remove();
   box = null;
   const u = update(), put = JSON.parse(localStorage.getItem("update-later") || "{}");
-  if (!u || (put.version === u.to && Date.now() - put.at < WEEK)) return;
+  if (!u || (!state && put.version === u.to && Date.now() - put.at < WEEK)) return;
+  const busy = state && PHASES[state.phase] && state.phase !== "cancelled";
   box = h("div", { class: "update", role: "status" },
-    h("b", {}, "Update available"),
-    h("small", {}, u.from ? `This app is ${u.from}. Version ${u.to} is ready.` : `Version ${u.to} of this app is ready.`),
-    btn("How to update", showUpdate),
-    iconBtn("close", "Remind me in a week", () => {
+    h("b", {}, busy ? "Updating" : state?.phase === "failed" ? "The update did not work" : "Update available"),
+    h("small", {}, state ? PHASES[state.phase] || state.message : u.from ? `This app is ${u.from}. Version ${u.to} is ready.` : `Version ${u.to} of this app is ready.`),
+    !busy && btn(state ? "Try again" : updateLabel(), startUpdate),
+    state?.phase === "failed" && btn("Do it by hand", showUpdate),
+    !busy && iconBtn("close", "Remind me in a week", () => {
+      state = null;
       localStorage.setItem("update-later", JSON.stringify({ version: u.to, at: Date.now() }));
       draw();
     }));
@@ -56,6 +74,7 @@ function draw() {
 if (inApp) {
   on("online", draw);
   roomy.addEventListener("change", draw);
+  addEventListener("desktopupdate", e => { state = e.detail; draw(); });
   addEventListener("desktopapp", () => { known = true; draw(); });
   // Older apps never introduce themselves.
   const wait = () => setTimeout(() => { known = true; draw(); }, 4000);

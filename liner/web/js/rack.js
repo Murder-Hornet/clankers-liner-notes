@@ -1,6 +1,6 @@
 // The page where effects are switched on, ordered and adjusted.
 import { api, on, store } from "./api.js";
-import { effectsOn, filtersOf, response } from "./effects.js";
+import { effectsOn, filtersOf, overtones, response } from "./effects.js";
 import { askText, btn, confirm, fill, grip, h, iconBtn, menu, sortable, toast } from "./ui.js";
 
 const me = Math.random().toString(36).slice(2);
@@ -241,13 +241,24 @@ function card(e) {
   const label = () => {
     const now = which() || "", mineToo = Object.keys(own[e.id] || {});
     fill(presets, !now && h("option", { value: "", selected: true }, "Custom"),
-      Object.keys(about.presets).map(n => h("option", { value: n, selected: n === now }, n)),
+      Object.entries(about.groups || { "": Object.keys(about.presets) }).map(([group, names]) => {
+        const all = names.map(n => h("option", { value: n, selected: n === now }, n));
+        return group ? h("optgroup", { label: group }, all) : all;
+      }),
       mineToo.length > 0 && h("optgroup", { label: "Yours" }, mineToo.map(n => h("option", { value: n, selected: n === now }, n))));
   };
   let curve = null, current;
+  const told = e.id === "tube" && h("p", { class: "dim hint", "aria-live": "off" });
+  const tell = () => {
+    if (!told) return;
+    const [second, third] = overtones(e.set), pc = v => v < 0.005 ? "almost no" : `${v >= 10 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2)}%`;
+    told.textContent = `At a typical level this adds ${pc(second)} second harmonic (warm, even) and ${pc(third)} third (firmer, odd). ${
+      Math.max(second, third) > 3.5 ? "That is guitar amp territory." : "That is in the range of hi-fi tube equipment."}`;
+  };
   const changed = () => {
     if (!e.on) { e.on = true; light.checked = true; summary(); }
     curve?.redraw();
+    tell();
     if (which() !== current) { current = which(); label(); }
     send();
   };
@@ -259,7 +270,8 @@ function card(e) {
     if (e.id === "parametric") return fill(body, bandEditor(e.set, changed));
     const knobs = Object.keys(p).filter(k => !p[k].choices), choices = Object.keys(p).filter(k => p[k].choices);
     if (e.id === "console") curve = plot("console", e.set);
-    fill(body, curve, h("div", { class: "knobs" }, knobs.map(turn)), choices.length > 0 && h("div", { class: "choices" }, choices.map(turn)));
+    fill(body, curve, h("div", { class: "knobs" }, knobs.map(turn)), choices.length > 0 && h("div", { class: "choices" }, choices.map(turn)), told);
+    tell();
   };
   presets.addEventListener("change", () => {
     const s = named()[presets.value];
@@ -277,7 +289,7 @@ function card(e) {
         try { own = await api("effects/preset", { id: e.id, name, set: null }); current = which(); label(); } catch (err) { toast(err.message, { bad: true }); }
       }
     }, "danger"],
-    ["Reset", () => { e.set = copy(e.id === "parametric" || e.id === "console" ? about.presets.Flat : Object.fromEntries(Object.entries(about.params).map(([k, p]) => [k, p.default]))); draw(); changed(); }],
+    ["Reset", () => { e.set = copy(e.id === "parametric" || e.id === "console" ? about.presets.Flat : e.id === "tube" ? about.presets["300B single-ended"] : Object.fromEntries(Object.entries(about.params).map(([k, p]) => [k, p.default]))); draw(); changed(); }],
   ]);
   const unfold = show => { show ? open.add(e.id) : open.delete(e.id); title.setAttribute("aria-expanded", String(show)); body.hidden = settings.hidden = !show; if (show && !body.firstChild) draw(); };
   const light = h("input", { type: "checkbox", role: "switch", "aria-label": about.name, checked: e.on, onchange: () => { e.on = light.checked; if (e.on) unfold(true); summary(); send(); } });
