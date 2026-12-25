@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import threading
+import time
 
 import pytest
 from test_server import app, music, song  # noqa: F401
@@ -54,13 +56,15 @@ def test_looked_up_when_asked_for_and_own_link_first(app, monkeypatch):  # noqa:
     aid = app.db.value("SELECT id FROM artists WHERE name='Alpha'")
     app.db.set("online", True)
     monkeypatch.setattr(app.enricher, "start", lambda: None)
+    asked = []
+    monkeypatch.setattr(app.enricher, "want_links", asked.append)
     X = {"X-Liner": "1"}
 
     async def go():
         async with TestClient(TestServer(app.build())) as c:
             async def get():
                 return await (await c.get(f"/api/artists/{aid}/support")).json()
-            assert (await get())["links"] == [] and app.enricher._urgent[0] == ("links", aid)
+            assert (await get())["links"] == [] and asked == [aid]
             with app.db.write() as w:  # an import could hold anything
                 w.execute("UPDATE artists SET links_at=1, links=? WHERE id=?", (json.dumps([
                     {"kind": "site", "name": "x", "url": "javascript:alert(1)"}, {"kind": "site", "name": "Official website", "url": "https://a.com/"}]), aid))
@@ -81,6 +85,28 @@ def test_lookup_saves_links(app, monkeypatch):  # noqa: F811
     e._do_links(aid)
     assert json.loads(app.db.value("SELECT links FROM artists WHERE id=?", aid))[0]["name"] == "Patreon"
     assert told == [{"enriched": {"kind": "support", "id": aid}}]
+
+
+def test_links_do_not_wait_for_the_album_being_looked_up(app, monkeypatch):  # noqa: F811
+    from liner.enrich import Offline
+    aid, tries = app.db.value("SELECT id FROM artists WHERE name='Alpha'"), []
+    app.db.set("online", True)
+    e, done = Enricher(app.db, app.art), threading.Event()
+    monkeypatch.setattr(e._stop, "wait", lambda s: False)
+
+    def look(ref):
+        tries.append(ref)
+        if len(tries) == 1:
+            raise Offline("busy")
+        done.set()
+    e._do_links = look
+    e.want_links(aid)  # the main loop is not even running
+    assert done.wait(5) and tries == [aid, aid]
+    for _ in range(100):
+        if not e._links_wanted:
+            break
+        time.sleep(0.02)
+    assert not e._links_wanted
 
 
 def test_songwriters_in_how_it_was_made(app):  # noqa: F811

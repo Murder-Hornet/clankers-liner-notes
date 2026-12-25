@@ -116,6 +116,8 @@ class Enricher:
                  reindex=lambda: None):
         self.db, self.art, self.notify, self.reindex = db, art, notify, reindex
         self._urgent: deque = deque()
+        self._links_wanted: list[int] = []
+        self._links_lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
         self.web = Web(self._stop)
@@ -671,10 +673,34 @@ class Enricher:
         self.notify(enriched={"kind": "support", "id": artist_id})
 
     def want_links(self, artist_id: int):
-        """Someone is looking at this artist."""
-        if ("links", artist_id) not in self._urgent:
-            self._urgent.appendleft(("links", artist_id))
-            self._wake.set()
+        """Someone is looking at this artist, so do not wait for the album being looked up."""
+        with self._links_lock:
+            if artist_id in self._links_wanted:
+                return
+            self._links_wanted.append(artist_id)
+            if len(self._links_wanted) == 1:
+                threading.Thread(target=self._links_loop, name="links", daemon=True).start()
+
+    def _links_loop(self):
+        while True:
+            with self._links_lock:
+                if not self._links_wanted or self._stop.is_set():
+                    self._links_wanted.clear()
+                    return
+                ref = self._links_wanted[-1]  # the page opened last
+            for again in (True, True, False):
+                try:
+                    if self.db.get("online", True):
+                        self._do_links(ref)
+                except (Offline, OSError) as e:
+                    log.info("support links are waiting: %s", e)
+                    if again and not self._stop.wait(45):
+                        continue
+                except Exception:
+                    log.exception("support links for %s", ref)
+                break
+            with self._links_lock:
+                self._links_wanted.remove(ref)
 
     def _find_artist(self, ar: dict) -> str | None:
         found = (self.web.mb("artist", query=f"artist:{_quote(ar['name'])}", limit=5) or {}
