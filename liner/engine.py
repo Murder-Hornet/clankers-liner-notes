@@ -633,7 +633,7 @@ class Engine:
                 if n < -8:
                     silence(min(-n, rate // 10))
                     return None
-                if n > 8:
+                if n > (8 if frame else rate // 1000):  # a hair late: rather that than lose its first note
                     taken += min(n, len(x) - taken)
                     return None
                 steering.reset()

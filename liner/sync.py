@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import threading
 import time
 from collections import deque
@@ -107,25 +108,53 @@ def gain(percent: float | None) -> float:
 
 
 class Clock:
-    """The server's clock, as seen from another computer. The quickest answers tell it best."""
+    """The server's clock, as seen from another computer.
+
+    An answer that took long says little, because nobody knows on which leg it was held up. Wi-Fi
+    cards doze between packets, which costs a tenth of a second or more; so this asks in quick
+    bursts, whose first questions wake everything up, and believes the quickest answers.
+    """
+
+    BURST, ENOUGH = 40, 6
+    DRIFT = 5e-5  # how far two clocks may move apart, in seconds per second
 
     def __init__(self, server: str):
         self.server = urlsplit(server)
         self.offset: float | None = None
-        self.wanted = threading.Event()
-        self._answers: deque = deque(maxlen=12)
+        self.wanted, self.asked = threading.Event(), 0.0
+        self._answers: deque = deque(maxlen=400)
         threading.Thread(target=self._run, name="clock", daemon=True).start()
 
     def __call__(self) -> float | None:
+        self.asked = time.monotonic()
         self.wanted.set()
         return None if self.offset is None else time.monotonic() + self.offset
 
     def heard(self, sent: float, theirs: float, back: float):
         self._answers.append((back - sent, theirs - (sent + back) / 2, back))
-        best = min((a for a in self._answers if back - a[2] < 8), key=lambda a: a[0])
-        new = best[1]
-        # Ease into small changes; take a large one, such as after a restart, at once.
-        self.offset = new if self.offset is None or abs(new - self.offset) > 0.05 else self.offset + (new - self.offset) * 0.25
+
+    def settle(self, now: float):
+        """Believe the answer with the least room for error, and ease into small changes."""
+        new = min(self._answers, key=lambda a: a[0] / 2 + (now - a[2]) * self.DRIFT)[1]
+        self.offset = new if self.offset is None or abs(new - self.offset) > 0.02 else self.offset + (new - self.offset) * 0.3
+
+    def _burst(self, conn):
+        quickest, good, began = 1e9, 0, time.monotonic()
+        for i in range(self.BURST):
+            sent = time.monotonic()
+            conn.request("GET", "/api/clock")
+            r = conn.getresponse()
+            data = r.read()
+            back = time.monotonic()
+            self.heard(sent, float(json.loads(data)["now"]), back)
+            took = back - sent
+            good = good + 1 if took < quickest * 1.2 else good
+            if took < quickest / 1.5:  # it has only now woken up
+                good = 1
+            quickest = min(quickest, took)
+            if (good >= self.ENOUGH and i > 11 and quickest < 0.02) or back - began > 3:
+                break
+        self.settle(time.monotonic())
 
     def _run(self):
         conn = None
@@ -136,15 +165,16 @@ class Clock:
                     u = self.server
                     kind = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
                     conn = kind(u.hostname, u.port, timeout=4)
-                for _ in range(4):
-                    sent = time.monotonic()
-                    conn.request("GET", "/api/clock")
-                    r = conn.getresponse()
-                    back = time.monotonic()
-                    self.heard(sent, float(json.loads(r.read())["now"]), back)
-                    time.sleep(0.02)
+                    conn.connect()
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self._burst(conn)
             except (OSError, ValueError, KeyError, http.client.HTTPException):
                 if conn:
                     conn.close()
                 conn = None
-            time.sleep(0.3 if len(self._answers) < 8 else 2)
+                time.sleep(0.5)
+                continue
+            if time.monotonic() - self.asked > 60:  # playing alone again
+                self.wanted.clear()
+            else:
+                time.sleep(4)

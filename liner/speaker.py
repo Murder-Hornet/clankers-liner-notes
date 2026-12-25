@@ -45,6 +45,8 @@ class Speaker(engine.Engine):
     def cmd_device(self, device: dict, preroll_ms: int = 200, **_):
         if device.get("id") not in self.known or device.get("kind") not in ("hardware", "shared"):
             return self.emit(event="error", kind="device", token=None, message="That output is no longer available.")
+        if "trim_ms" in device:  # about to play in step with others
+            self.clock()
         super().cmd_device(device, max(0, min(2000, int(preroll_ms))))
 
 

@@ -202,4 +202,5 @@ def test_clock_trusts_the_quickest_answers(monkeypatch):
     for i in range(40):
         there, back = 0.0005 + rng.exponential(0.01) * (i % 4 > 0), 0.0005 + rng.exponential(0.01) * (i % 4 > 0)
         c.heard(100 + i, 5000 + i + there, 100 + i + there + back)
+        c.settle(101 + i)
     assert abs(c.offset - 4900) < 0.0005

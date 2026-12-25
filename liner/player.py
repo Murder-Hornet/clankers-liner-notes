@@ -21,7 +21,7 @@ from .stream import FORMATS
 
 log = logging.getLogger("liner.player")
 LOOKAHEAD = 3
-LEAD = 1.2          # seconds that several rooms get to be ready together
+LEAD = 1.8          # seconds that several rooms get to be ready together
 START_VOLUME = 40   # percent, for a player nobody has set yet
 CONFIG = ("id", "kind", "card_index", "allow_conversion", "dop")
 

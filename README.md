@@ -229,7 +229,10 @@ room also has its own.
 There is no multicast, which many Wi-Fi networks carry badly. Each player fetches the song by itself, measures
 the server's clock, and is told the moment the song starts. It compares that with what its sound card is
 playing and corrects by a few samples in two thousand when they drift apart, so rooms are in step but not bit-perfect. In tests with simulated
-sound cards that disagreed on speed, rooms stayed within 2 ms. A network that delays data more in one direction than the other adds to that.
+sound cards that disagreed on speed, rooms stayed within 2 ms. Over a real network the clocks add to that, usually about a millisecond.
+
+Players and the server work best on a network cable. Wi-Fi works too, but turn off power saving for it on
+the computers that take part (`sudo iw dev wlan0 set power_save off`): a dozing Wi-Fi card answers a tenth of a second late.
 
 - If a room sounds late because its amplifier or TV adds a delay, set **Timing** for it.
 - A room that loses the network plays on from what it has, or rejoins at the right moment. If the first room
