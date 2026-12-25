@@ -44,6 +44,15 @@ function told() {  // once, after the server came back
   toast(r.ok ? `The server was updated to ${r.version}` : `Version ${r.version} did not start on this server, so the previous version was put back.`, { bad: !r.ok, ms: 9000 });
 }
 
+/** Why there is nothing to install, also when the numbers differ. */
+function current(mine) {
+  const offer = store.hello?.desktop?.version || store.hello?.version;
+  if (!offer || mine === offer) return "Up to date. Same version as the server.";
+  return window.desktopApp.build === store.hello?.desktop?.build
+    ? "Up to date. Only the server has changed since this version, so there is nothing to install here."
+    : "Newer than the app your server offers, so there is nothing to install here.";
+}
+
 export function versions(toggle, players) {
   const root = h("section", { class: "versions-info" });
   const line = (name, version, note, ...more) => h("div", { class: "line" }, h("span", { class: "grow" }, h("b", {}, name), h("small", { class: "dim" }, note)), h("span", { class: "v" }, version), more);
@@ -60,10 +69,10 @@ export function versions(toggle, players) {
           if (r) toast(r.available ? `Version ${r.latest} is available` : `The server is up to date (${r.version})`);
         })),
       toggle("Look for server updates once a day", "Asks GitHub which version is the newest. Nothing about you or your music is sent.", u.daily !== false, v => act("update/daily", { on: v })),
-      inApp && line("Desktop app on this computer", mine || "Older than 1.14", app ? `Version ${app.to} is available from your server.` : mine ? "Up to date with your server." : "Checking…"),
+      inApp && line("Desktop app on this computer", mine || "Older than 1.14", app ? `Version ${app.to} is available from your server.` : mine ? current(mine) : "Checking…"),
       inApp && app && h("div", { class: "row" }, btn(updateLabel(), startUpdate)),
       !inApp && h("p", { class: "dim" }, "You are using a browser, which always shows the version of the server. In the desktop app, its own version appears here."),
-      players.map(p => line(`Player: ${p.name}`, p.version || "Older than 1.21", p.version === (store.hello?.version) ? "Same version as the server." : "Run the install command under Other devices on it again to update it.")));
+      players.map(p => line(`Player: ${p.name}`, p.version || "Older than 1.21", p.version === (store.hello?.version) ? "Same version as the server." : "Differs from the server. To update it, run the install command under Other devices on it again.")));
     for (const b of root.querySelectorAll(".row .btn")) b.disabled = busy;
   };
   section = { root, show };
