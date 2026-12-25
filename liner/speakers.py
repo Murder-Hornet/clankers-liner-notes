@@ -28,7 +28,8 @@ class Speaker:
         self.session = None
         self.sent = 0  # commands so far, to notice when some got lost on the way
         self.devices: list[dict] = []
-        self.effects = False  # older desktop apps cannot run them
+        self.effects = self.sync = self.volume = False  # older desktop apps cannot do these
+        self.headless = False  # a player without a screen: liner-player
         self.outbox: asyncio.Queue | None = None  # None while not connected
         self.listed = threading.Event()
         self.leaving: asyncio.TimerHandle | None = None
@@ -56,23 +57,31 @@ class Speakers:
     def __init__(self, on_event, on_back, on_gone):
         self.on_event, self.on_back, self.on_gone = on_event, on_back, on_gone
         self.all: dict[str, Speaker] = {}
+        self.network: dict[str, object] = {}  # Sonos and Chromecast, see cast.py
         self.loop: asyncio.AbstractEventLoop | None = None
 
     # -- used by the player, from any thread ---------------------------------
 
     def connected(self, ref: str) -> bool:
         s = self.all.get(ref)
-        return bool(s and s.outbox)
+        return ref in self.network or bool(s and s.outbox)
 
     def name(self, ref: str) -> str | None:
-        s = self.all.get(ref)
+        s = self.network.get(ref) or self.all.get(ref)
         return s and s.name
 
     def effects(self, ref: str) -> bool:
         s = self.all.get(ref)
         return bool(s and s.effects)
 
+    def can(self, ref: str, what: str) -> bool:
+        s = self.all.get(ref)
+        return bool(s and getattr(s, what))
+
     def send(self, ref: str, message: dict) -> bool:
+        if ref in self.network:
+            self.network[ref].send(message)
+            return True
         s = self.all.get(ref)
         box = s and s.outbox
         if not box or not self.loop:
@@ -83,15 +92,15 @@ class Speakers:
         self.loop.call_soon_threadsafe(box.put_nowait, json.dumps(message))
         return True
 
-    def list(self, skip: tuple[str, str] | None = None) -> list[tuple[Speaker, list[dict]]]:
-        """Every connected computer and its outputs as they are now. `skip` is the one in use."""
+    def list(self, skip: dict[str, str] | None = None) -> list[tuple[Speaker, list[dict]]]:
+        """Every connected computer and its outputs as they are now. `skip` has those in use."""
         here = [s for s in list(self.all.values()) if s.outbox]
         for s in here:
             s.listed.clear()
-            self.send(s.id, {"cmd": "devices", "skip": skip[1] if skip and skip[0] == s.id else None})
+            self.send(s.id, {"cmd": "devices", "skip": (skip or {}).get(s.id)})
         for s in here:
             s.listed.wait(4)
-        return [(s, s.devices) for s in here]
+        return [(s, s.devices) for s in here + list(self.network.values())]
 
     def hang_up(self):
         """The server is stopping. Runs in the event loop."""
@@ -114,7 +123,8 @@ class Speakers:
                 raise ValueError
             s = self.all.get(ref) or self.all.setdefault(ref, Speaker(ref, ""))
             s.name, s.devices = str(hello["name"])[:80] or "Computer", _devices(hello["devices"])
-            s.effects = bool(hello.get("effects"))
+            for what in ("effects", "sync", "volume", "headless"):
+                setattr(s, what, bool(hello.get(what)))
             same = s.session == hello["session"] and hello.get("seen") == s.sent
             s.session = hello["session"]
             if s.leaving:

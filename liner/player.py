@@ -7,6 +7,7 @@ import itertools
 import json
 import logging
 import random
+import socket
 import subprocess
 import sys
 import threading
@@ -20,6 +21,8 @@ from .stream import FORMATS
 
 log = logging.getLogger("liner.player")
 LOOKAHEAD = 3
+LEAD = 1.2          # seconds that several rooms get to be ready together
+START_VOLUME = 40   # percent, for a player nobody has set yet
 CONFIG = ("id", "kind", "card_index", "allow_conversion", "dop")
 
 
@@ -48,10 +51,11 @@ class Player:
         self._saved_at = 0.0
         self._engine: subprocess.Popen | None = None
         self._closing = False
-        self._volume: int | None = None
+        self._volumes: dict[str, int | None] = {}  # by output
+        self._due: float | None = None  # when the current song began, if several rooms play
         self._sent_queue: list[str] | None = None
         self._effects: dict | None = None
-        self._missed = False         # a command did not reach the other computer
+        self._missed: set[str] = set()  # players that a command did not reach
         self.speakers = Speakers(self._on_event, self._speaker_back, self._speaker_gone)
         self._restore()
         self._spawn()
@@ -63,20 +67,33 @@ class Player:
             [sys.executable, "-m", "liner.engine"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             text=True, bufsize=1)
         threading.Thread(target=self._read_events, args=(self._engine,), daemon=True).start()
-        if not self._speaker():
-            self._send_device()
+        for out in self._outputs():
+            if not out.get("speaker"):
+                self._send_device(out)
 
     def _speaker(self) -> str | None:
         """The other computer that is playing, or None when it is this one. See speakers.py."""
         return (self.db.get("output") or {}).get("speaker")
 
-    def _send(self, cmd: str, **kw):
-        """To whichever engine is in use."""
-        if ref := self._speaker():
-            if not self.speakers.send(ref, {"cmd": cmd, **kw}):
-                self._missed = True
-        else:
+    def _rooms(self) -> list[dict]:
+        """Outputs that play along with the chosen one, in step."""
+        return self.db.get("rooms") or []
+
+    def _outputs(self) -> list[dict]:
+        """Everything that plays. The first one tells us how far the music is."""
+        out = self.db.get("output")
+        return [out, *self._rooms()] if out else []
+
+    def _to(self, ref: str | None, cmd: str, **kw):
+        if not ref:
             self._send_here(cmd, **kw)
+        elif not self.speakers.send(ref, {"cmd": cmd, **kw}):
+            self._missed.add(ref)
+
+    def _send(self, cmd: str, **kw):
+        """To every engine in use."""
+        for out in self._outputs() or [{}]:
+            self._to(out.get("speaker"), cmd, **kw)
 
     def _send_here(self, cmd: str, **kw):
         try:
@@ -102,8 +119,12 @@ class Player:
             except Exception:  # no session bus
                 pass
         with self.lock:
-            if self._speaker():  # playing elsewhere; only start a fresh one
-                return self._spawn()
+            if self._speaker():  # led from elsewhere; start a fresh one, and let it join in again
+                self._spawn()
+                for out in self._rooms():
+                    if not out.get("speaker"):
+                        self._join(out)
+                return
             self._loaded = False
             if self.state == "playing":
                 self.state = "paused"
@@ -113,9 +134,13 @@ class Player:
 
     def _on_event(self, e: dict, speaker: str | None = None):
         with self.lock:
-            if speaker != self._speaker():
-                return  # the last words of an output that is no longer used
             kind = e["event"]
+            if speaker != self._speaker():
+                room = next((o for o in self._rooms() if o.get("speaker") == speaker), None)
+                if room and kind == "error" and e["kind"] != "decode":
+                    self._say("room", f"{self._place(room)}: {e['message']}")
+                    self._changed()
+                return  # or the last words of an output that is no longer used
             if kind == "position":
                 if e["token"] == self._qid():
                     self._at(e["position"])
@@ -134,6 +159,10 @@ class Player:
                 self.stream = {"source": e["source"], "output": e["output"]}
                 if self.notice and self.notice["kind"] != "decode":
                     self.notice = None
+                if self._rooms() and e.get("due"):
+                    self._due = e["due"]
+                    for room in self._rooms():
+                        self._to(room.get("speaker"), "due", token=e["token"], due=self._due)
                 self._feed()
                 self._background(self.on_track, self.queue[i]["track_id"])
             elif kind == "paused":
@@ -145,6 +174,11 @@ class Player:
                 self._at(0.0)
             elif kind == "error":
                 self._on_error(e)
+            elif kind == "volume":  # turned on the speaker itself
+                self._volumes[self.db.get("output")["id"]] = e["percent"]
+            elif kind == "outside" and self.state != "stopped":  # paused or resumed with the speaker's own app
+                self._at(e["position"])
+                self.state = e["state"]
             elif kind == "xrun":
                 log.warning("buffer underrun (%s so far)", e["count"])
                 return
@@ -175,7 +209,9 @@ class Player:
         with self.lock:
             self._closing = True
             self._save()
-            self._send("stop") if self._speaker() else None
+            for out in self._outputs():
+                if out.get("speaker"):
+                    self._to(out["speaker"], "stop")
             self._send_here("quit")
         try:
             self._engine.wait(5)
@@ -211,25 +247,27 @@ class Player:
                 c.execute("INSERT INTO plays VALUES (?,?)",
                           (self.queue[self.index]["track_id"], time.time()))
 
-    def _item(self, q: dict) -> dict:
-        if self._speaker():
+    def _item(self, q: dict, ref: str | None) -> dict:
+        if ref:
             return {"token": q["qid"], "path": f"stream:{q['track_id']}"}
         path = self.db.value("SELECT path FROM tracks WHERE id=?", q["track_id"])
         return {"token": q["qid"], "path": path or ""}
 
-    def _upcoming(self) -> list[dict]:
+    def _upcoming(self, ref: str | None) -> list[dict]:
         if self.repeat == "one":
-            return [self._item(self.queue[self.index])] * LOOKAHEAD
+            return [self._item(self.queue[self.index], ref)] * LOOKAHEAD
         rest = self.queue[self.index + 1:self.index + 1 + LOOKAHEAD]
         if self.repeat == "all" and len(rest) < LOOKAHEAD:
             wrap = itertools.cycle(self.queue)
             rest = rest + [next(wrap) for _ in range(LOOKAHEAD - len(rest))]
-        return [self._item(q) for q in rest]
+        return [self._item(q, ref) for q in rest]
 
     def _feed(self):
         """Tell the engine what follows, so it can join tracks seamlessly."""
         if self._loaded and self._qid():
-            self._send("upcoming", after=self._qid(), items=self._upcoming())
+            for out in self._outputs():
+                ref = out.get("speaker")
+                self._to(ref, "upcoming", after=self._qid(), items=self._upcoming(ref))
 
     def _start(self, position: float = 0.0):
         if not self._qid():
@@ -238,6 +276,8 @@ class Player:
             self.state = "paused"
             self._say("no_output", "Choose where the music should play.")
             return
+        if self._speaker() and not self.speakers.connected(self._speaker()):
+            self._lead_on()
         ref = self._speaker()
         if ref and not self.speakers.connected(ref):
             self.state, self._loaded = "paused", False
@@ -248,8 +288,16 @@ class Player:
         self.state, self.ended, self._loaded, self.stream = "playing", False, True, None
         self.notice = None
         self._at(position)
-        self._send("play", item=self._item(self.queue[self.index]), position=position,
-                   upcoming=self._upcoming())
+        together = {}
+        if self._rooms():
+            together["at"] = at = time.monotonic() + LEAD
+            self._due = at - position
+        for out in self._outputs():
+            self._play_on(out.get("speaker"), position, **together)
+
+    def _play_on(self, ref: str | None, position: float, **together):
+        self._to(ref, "play", item=self._item(self.queue[self.index], ref), position=position,
+                 upcoming=self._upcoming(ref), **together)
 
     def _changed(self):
         self._save()
@@ -288,7 +336,8 @@ class Player:
                 part = ids_list[i:i + 500]
                 for r in self.db.all(
                     "SELECT t.id, t.title, t.artist, t.artist_id, t.album_id, t.duration, t.missing, "
-                    "al.title AS album, al.cover, al.color FROM tracks t "
+                    "al.title AS album, al.cover, al.color, "
+                    "COALESCE('release-group/' || al.mb_group, 'release/' || al.mb_release) AS online_cover FROM tracks t "
                     "LEFT JOIN albums al ON al.id=t.album_id "
                     f"WHERE t.id IN ({','.join('?' * len(part))})", *part):
                     info[r["id"]] = r
@@ -296,7 +345,10 @@ class Player:
                 "state": self.state, "index": self.index, "repeat": self.repeat,
                 "shuffle": self.shuffle, "position": self._now(), "ended": self.ended,
                 "stream": self.stream, "notice": self.notice,
-                "output": (out := self.output()) and {**out, "effects": self.effects_possible()}, "volume": self._volume,
+                "output": (out := self.output()) and {**out, "effects": self.effects_possible()}, "volume": self._loudest(),
+                "rooms": [{"id": o["id"], "name": self._place(o), "volume": self._volumes.get(o["id"]),
+                           "connected": not o.get("speaker") or self.speakers.connected(o["speaker"])}
+                          for o in self._outputs()] if self._rooms() else [],
                 "queue": [{"qid": x["qid"], **info[x["track_id"]]} for x in q
                           if x["track_id"] in info],
             }
@@ -341,6 +393,8 @@ class Player:
                 self._at(self._now())
                 self.state = "paused"
                 self._send("pause")
+                if self._rooms():
+                    self._loaded = False  # they set off together again
                 self._changed()
 
     def resume(self):
@@ -391,7 +445,9 @@ class Player:
             if not self._qid():
                 return
             self._at(max(0.0, position))
-            if self._loaded:
+            if self._rooms() and self.state == "playing":
+                self._start(self.position)
+            elif self._loaded:
                 self._send("seek", position=self.position)
             self._changed()
 
@@ -485,31 +541,47 @@ class Player:
     # -- output ------------------------------------------------------------
 
     def output(self) -> dict | None:
-        out = self.db.get("output")
+        return self._with_prefs(self.db.get("output"))
+
+    def _with_prefs(self, out: dict | None) -> dict | None:
         if not out:
             return None
         prefs = self.db.get("device_prefs", {}).get(out["id"], {})
         return {**out, "transport": prefs.get("transport") or usual_format(out["id"]),
-                "allow_conversion": bool(prefs.get("allow_conversion")),
-                "dop": bool(prefs.get("dop")),
-                "volume_control": bool(prefs.get("volume_control"))}
+                "allow_conversion": bool(prefs.get("allow_conversion", out.get("headless"))),
+                "dop": bool(prefs.get("dop")), "trim_ms": prefs.get("trim_ms", 0),
+                "volume_control": bool(out.get("kind") == "network" or prefs.get("volume_control", out.get("headless")))}
 
-    def _send_device(self):
-        out = self.output()
+    @staticmethod
+    def _place(out: dict) -> str:
+        return out.get("speaker_name") or f"{socket.gethostname()} (server)"
+
+    def _send_device(self, out: dict | None = None):
+        out = self._with_prefs(out) or self.output()
         if out:
-            self._send_effects()
-            self._send("device", device=self.device_config(), preroll_ms=self.db.get("preroll_ms", 200))
+            ref = out.get("speaker")
+            self._send_effects(out)
+            if out["kind"] != "network" and (not ref or self.speakers.can(ref, "volume")):
+                soft = out["volume_control"] and not self._in_hardware(out)
+                self._to(ref, "volume", percent=self._stored(out["id"]) if soft else None)
+            self._to(ref, "device", device=self.device_config(out), preroll_ms=self.db.get("preroll_ms", 200))
             self._refresh_volume(out)
 
-    def device_config(self) -> dict:
-        """What an engine has to know about the chosen output."""
-        out = self.output() or {}
+    def config_for(self, ref: str | None) -> dict:
+        """The same for whichever player asks for a song."""
+        return self.device_config(next((self._with_prefs(o) for o in self._outputs() if ref and o.get("speaker") == ref), None))
+
+    def device_config(self, out: dict | None = None) -> dict:
+        """What an engine has to know about its output."""
+        out = out or self.output() or {}
         config = {k: out.get(k) for k in CONFIG}
         config["caps"] = self.db.get("device_caps", {}).get(out.get("id"))
+        if self._rooms():
+            config.update(dop=False, trim_ms=out.get("trim_ms", 0))
         if self.effects_possible() and effects.active(self.effects()):
             config["dop"] = False  # DSD has to become PCM before anything can be done to it
         if out.get("speaker"):
-            config.update(id=out["id"].split("|", 1)[1], transport=out["transport"])
+            config.update(id=out["id"].split("|", 1)[1], transport=out["transport"], ref=out["speaker"])
         return config
 
     # -- effects -----------------------------------------------------------
@@ -520,14 +592,15 @@ class Player:
             self._effects = effects.clean(self.db.get("effects"))
         return self._effects
 
-    def effects_possible(self) -> bool:
-        """Whether the chosen output can run effects."""
-        ref = self._speaker()
+    def effects_possible(self, out: dict | None = None) -> bool:
+        """Whether an output, by default the chosen one, can run effects."""
+        ref = out.get("speaker") if out else self._speaker()
         return self.speakers.effects(ref) if ref else effects.available
 
-    def _send_effects(self):
-        if self.effects_possible():
-            self._send("effects", effects=self.effects())
+    def _send_effects(self, *outputs):
+        for out in outputs or self._outputs() or [{}]:
+            if self.effects_possible(out):
+                self._to(out.get("speaker"), "effects", effects=self.effects())
 
     def set_effects(self, given: dict) -> dict:
         with self.lock:
@@ -545,14 +618,25 @@ class Player:
     def _speaker_back(self, ref: str, same: bool):
         """A desktop app connected. `same`: its engine kept running since we last heard from it."""
         with self.lock:
+            if room := next((o for o in self._rooms() if o.get("speaker") == ref), None):
+                missed = ref in self._missed
+                self._missed.discard(ref)
+                if same and not missed:
+                    self._feed()
+                    self._to(ref, "pause") if self.state != "playing" else None
+                else:
+                    self._to(ref, "stop")
+                    self._join(room)
+                return self._changed()
             if ref != self._speaker():
                 self.speakers.send(ref, {"cmd": "stop"})  # it may not know that it was replaced
                 return
-            goes_on = same and self._loaded and not self._missed
-            self._missed = False
+            goes_on = same and self._loaded and ref not in self._missed
+            self._missed.discard(ref)
             if goes_on:
                 self._feed()
-                self._send("resume" if self.state == "playing" else "pause")
+                if self.state != "playing" or not self._rooms():
+                    self._to(ref, "resume" if self.state == "playing" else "pause")
                 return
             position, playing = self._now(), self.state == "playing"
             self._loaded, self.stream = False, None
@@ -570,6 +654,9 @@ class Player:
             if ref != self._speaker() or self.speakers.connected(ref):
                 return
             self._at(self._now())
+            if self.state == "playing" and self._lead_on():  # the other rooms carry on
+                self._start(self.position)
+                return self._changed()
             was, self._loaded, self.stream = self.state, False, None
             if was == "playing":
                 self.state = "paused"
@@ -578,33 +665,33 @@ class Player:
 
     def devices(self) -> list[dict]:
         out = self.db.get("output") or {}
-        busy = out.get("id") if self._loaded else None
+        using = {o.get("speaker"): o["id"].split("|", 1)[-1] for o in self._outputs()} if self._loaded else {}
+        rooms = self._rooms()
         known = self.db.get("device_caps", {})
         ref = out.get("speaker")
-        devices = alsa.list_devices(skip_probe=None if ref else busy)
-        in_use = (ref, busy.split("|", 1)[1]) if ref and busy else None
-        for s, theirs in self.speakers.list(in_use):
-            devices += [{**d, "id": f"{s.id}|{d['id']}", "speaker": s.id, "speaker_name": s.name} for d in theirs]
-        if ref and not any(d["id"] == out["id"] for d in devices):
-            devices.append({**out, "connected": False, "busy": False, "caps": None})
+        devices = alsa.list_devices(skip_probe=using.get(None))
+        for s, theirs in self.speakers.list(using):
+            devices += [{**d, "id": f"{s.id}|{d['id']}", "speaker": s.id, "speaker_name": s.name, "headless": s.headless} for d in theirs]
+        for o in self._outputs():
+            if o.get("speaker") and not any(d["id"] == o["id"] for d in devices):
+                devices.append({**o, "connected": False, "busy": False, "caps": None})
         prefs = self.db.get("device_prefs", {})
         for d in devices:
             if d["caps"]:
                 known[d["id"]] = d["caps"]
             else:
                 d["caps"] = known.get(d["id"])
-            if d["id"] == busy:
+            if d["id"].split("|", 1)[-1] == using.get(d.get("speaker")):
                 d["busy"] = False
+            d["room"] = any(o["id"] == d["id"] for o in rooms)
+            d["can_sync"] = self._can_sync(d)
             d["selected"] = d["id"] == out.get("id")
-            p = prefs.get(d["id"], {})
-            d["allow_conversion"] = bool(p.get("allow_conversion"))
-            d["volume_control"] = bool(p.get("volume_control"))
-            d["dop"] = bool(p.get("dop"))
-            d["transport"] = p.get("transport") or usual_format(d["id"])
+            d.update(self._with_prefs(d))
+            d["can_volume"] = d["kind"] != "network" and (not d.get("speaker") or self.speakers.can(d["speaker"], "volume"))
             d["can_dop"] = bool(d["kind"] == "hardware" and d["caps"] and d["caps"]["bits"] >= 24
                                 and 176400 in d["caps"]["rates"])
             d["has_volume"] = d["kind"] == "hardware" and not d.get("speaker") and not any(
-                w in d["name"] for w in ("HDMI", "Digital", "IEC958", "S/PDIF"))
+                w in d["name"] for w in ("HDMI", "Digital", "IEC958", "S/PDIF")) and self._mixer(d) is not None
         self.db.set("device_caps", known)
         return devices
 
@@ -613,20 +700,91 @@ class Player:
         if not d:
             raise ValueError("That output is no longer available.")
         with self.lock:
-            position, moved = self._now(), d.get("speaker") != self._speaker()
+            position, moved = self._now(), d.get("speaker") != self._speaker() or bool(self._rooms())
             if moved:
                 self._send("stop")
-            self.db.set("output", {k: d[k] for k in (
-                "id", "kind", "name", "card", "card_index", "has_volume", "speaker", "speaker_name") if k in d})
+            self.db.set("rooms", [])
+            self.db.set("output", self._chosen(d))
             if self.notice and self.notice["kind"] != "decode":
                 self.notice = None
-            self._missed = False
+            self._missed.clear()
             self._send_device()
             if moved:  # carry on there from the same moment
                 self._loaded, self.stream = False, None
                 self._at(position)
                 if self.state == "playing":
                     self._start(position)
+            self._changed()
+
+    @staticmethod
+    def _chosen(d: dict) -> dict:
+        return {k: d[k] for k in ("id", "kind", "name", "card", "card_index", "has_volume", "speaker", "speaker_name",
+                                  "headless") if k in d}
+
+    # -- several rooms -----------------------------------------------------
+
+    def _can_sync(self, d: dict) -> bool:
+        ref = d.get("speaker")
+        return d["kind"] != "network" and (not ref or self.speakers.can(ref, "sync"))
+
+    def _join(self, out: dict):
+        """Bring one more room in on what is playing."""
+        self._send_device(out)
+        if self.state == "playing" and self._due is not None:
+            at = time.monotonic() + LEAD
+            self._play_on(out.get("speaker"), max(0.0, at - self._due), at=at)
+
+    def _lead_on(self) -> bool:
+        """The player that led is gone: let another room take its place. It may come back."""
+        lead, rooms = self.db.get("output"), self._rooms()
+        there = next((o for o in rooms if not o.get("speaker") or self.speakers.connected(o["speaker"])), None)
+        if there:
+            self.db.set("output", there)
+            self.db.set("rooms", [o for o in rooms if o is not there] + [lead])
+        return bool(there)
+
+    def set_room(self, device_id: str, on: bool):
+        """Add an output to what is playing, or take it out."""
+        d = next((d for d in self.devices() if d["id"] == device_id), None) if on else None
+        with self.lock:
+            outputs, position = self._outputs(), self._now()
+            if not on:
+                gone = next((o for o in outputs if o["id"] == device_id), None)
+                if not gone or len(outputs) < 2:
+                    return
+                left = [o for o in outputs if o is not gone]
+                self._to(gone.get("speaker"), "stop")
+                self.db.set("output", left[0])
+                self.db.set("rooms", left[1:])
+                if len(left) == 1:  # alone again: untouched samples, and DSD if it can
+                    self._due = None
+                    self._send_device()
+                if self.state == "playing" and (len(left) == 1 or gone is outputs[0]):
+                    self._start(position)
+                return self._changed()
+            if not d:
+                raise ValueError("That output is no longer available.")
+            if not outputs:
+                return self.select_output(device_id)
+            if any(o["id"] == device_id for o in outputs):
+                return
+            if any(o.get("speaker") == d.get("speaker") for o in outputs):
+                raise ValueError(f"{self._place(d)} is already playing on another output. One computer can play on one at a time.")
+            for o in (outputs[0], d):
+                if not self._can_sync(o):
+                    raise ValueError(f"{self._place(o)} cannot play in step with others."
+                                     + ("" if o["kind"] == "network" or o["id"].endswith("|browser") else " It needs a newer version of the app."))
+            self.db.set("rooms", [*self._rooms(), self._chosen(d)])
+            if len(outputs) == 1:
+                self._send_device()
+                self._send_device(self._chosen(d))
+                if self.state == "playing":
+                    self._start(position)
+                else:
+                    self._send("stop")
+                    self._loaded = False
+            else:
+                self._join(self._chosen(d))
             self._changed()
 
     def set_output_prefs(self, device_id: str, **prefs):
@@ -636,31 +794,73 @@ class Player:
             every = self.db.get("device_prefs", {})
             every.setdefault(device_id, {}).update(prefs)
             self.db.set("device_prefs", every)
-            self._send_device()
+            for out in self._outputs():
+                if out["id"] == device_id:
+                    self._send_device(out)
             if prefs.get("allow_conversion") and self.notice and self.notice["kind"] == "unsupported":
                 self._start(self.position)
             self._changed()
 
-    def _refresh_volume(self, out: dict):
-        self._volume = None
-        if out.get("volume_control") and out.get("has_volume") and not out.get("speaker") and out["card_index"] is not None:
-            try:
-                m = alsa.Mixer(out["card_index"])
-                self._volume = m.get()
-                m.close()
-            except alsa.AlsaError as e:
-                log.info("no mixer: %s", e)
+    # -- volume --------------------------------------------------------------
 
-    def set_volume(self, percent: int):
-        """Move the DAC's own hardware control. Samples are never scaled."""
-        with self.lock:
-            out = self.output()
-            if not out or self._volume is None:
-                raise ValueError("Volume control is off for this output.")
+    @staticmethod
+    def _mixer(out: dict, percent: int | None = None) -> int | None:
+        """The sound card's own control, on this computer. Samples are not scaled."""
+        if out.get("card_index") is None:
+            return None
+        try:
             m = alsa.Mixer(out["card_index"])
             try:
-                m.set(percent)
-                self._volume = m.get()
+                if percent is not None:
+                    m.set(percent)
+                return m.get()
             finally:
                 m.close()
+        except alsa.AlsaError as e:
+            log.info("no mixer: %s", e)
+            return None
+
+    @staticmethod
+    def _in_hardware(out: dict) -> bool:
+        return bool(out.get("has_volume") and not out.get("speaker"))
+
+    def _stored(self, device_id: str) -> int:
+        return self.db.get("device_prefs", {}).get(device_id, {}).get("volume", START_VOLUME)
+
+    def _refresh_volume(self, out: dict):
+        if out["kind"] == "network":
+            self._volumes.setdefault(out["id"], None)
+        elif not out["volume_control"]:
+            self._volumes[out["id"]] = None
+        else:
+            self._volumes[out["id"]] = self._mixer(out) if self._in_hardware(out) else self._stored(out["id"])
+
+    def _loudest(self) -> int | None:
+        """What the main slider shows: the loudest of the rooms that can be turned down."""
+        return max((v for o in self._outputs() if (v := self._volumes.get(o["id"])) is not None), default=None)
+
+    def set_volume(self, percent: int, device_id: str | None = None):
+        """One output's volume, or, without an output, that of all rooms together."""
+        percent = max(0, min(100, percent))
+        with self.lock:
+            able = [o for o in self._outputs() if self._volumes.get(o["id"]) is not None and device_id in (None, o["id"])]
+            if not able:
+                raise ValueError("Volume control is off for this output.")
+            top = self._loudest()
+            for o in able:
+                was = self._volumes[o["id"]]
+                new = percent if device_id or len(able) == 1 or not top else round(was * percent / top)
+                self._set_one(self._with_prefs(o), new)
             self._changed()
+
+    def _set_one(self, out: dict, percent: int):
+        self._volumes[out["id"]] = percent
+        if out["kind"] == "network":
+            return self._to(out["speaker"], "volume", percent=percent)
+        if self._in_hardware(out):
+            self._volumes[out["id"]] = self._mixer(out, percent)
+            return
+        every = self.db.get("device_prefs", {})
+        every.setdefault(out["id"], {})["volume"] = percent
+        self.db.set("device_prefs", every)
+        self._to(out.get("speaker"), "volume", percent=percent)

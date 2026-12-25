@@ -17,13 +17,15 @@ function signal(p) {
   if (!s) return null;
   const { output: o } = s, i = { ...s.source, ...s.source.original }; // what the file is, however it was sent
   const sent = sentAs(i);
+  if (o.network) return { from: i.lossy || i.dsd ? i.format : `${i.format} ${i.bits ? `${i.bits}-bit ` : ""}${khz(i.rate)}`, brief: sent || `FLAC ${+(o.rate / 1000).toFixed(1)}`, state: o.network, good: false };
   if (effectsOn()) return { from: i.lossy || i.dsd ? `${i.format}` : `${i.format} ${i.bits ? `${i.bits}-bit ` : ""}${khz(i.rate)}`, brief: sent || (i.dsd ? i.format : `${i.format} ${i.bits ? `${i.bits}/` : ""}${+(i.rate / 1000).toFixed(1)}`), state: "Effects", good: false };
   if (i.dsd && !sent) return { from: i.format, brief: i.format, state: i.dop ? "Bit-perfect" : "Converted", good: !!i.dop };
   const brief = `${i.format} ${i.bits ? `${i.bits}/` : ""}${+(i.rate / 1000).toFixed(1)}`;
   const from = i.lossy ? `${i.format} ${khz(i.rate)}` : `${i.format} ${i.bits ? `${i.bits}-bit ` : ""}${khz(i.rate)}`;
   if (sent) return { from: i.dsd ? i.format : from, brief: sent, state: "Compressed", good: false };
-  const state = o.converted ? "Converted" : o.shared ? "Shared mixer" : o.exact ? (i.lossy ? "Direct" : "Bit-perfect") : "Direct";
-  return { from, brief, state, good: !o.converted && !o.shared };
+  const turned = p.output?.kind !== "network" && p.volume != null && p.volume < 100 && !p.output?.has_volume;
+  const state = o.converted ? "Converted" : p.rooms?.length ? "In step" : turned ? "Volume" : o.shared ? "Shared mixer" : o.exact ? (i.lossy ? "Direct" : "Bit-perfect") : "Direct";
+  return { from, brief, state, good: !o.converted && !o.shared && !p.rooms?.length && !turned };
 }
 function showSignal() {
   const p = store.player, s = p.stream, x = signal(p);
@@ -37,7 +39,9 @@ function showSignal() {
     s.source.sent && ["Sent to", p.output?.speaker_name || "", sentAs(s.source) ? `${sentAs(s.source)} kbit/s, lossy, to use less data. You can change this under “Play on”.`
       : `${s.source.sent === "pcm" ? "Uncompressed" : "FLAC, lossless"}: the same samples arrive there.`],
     effectsOn() && ["Effects", effectNames().join(" → "), "They change the sound on purpose. Switch them off under Effects to hear the song untouched."],
-    ["Output", p.output?.name || "", o.converted && !s.source.dsd ? "This output does not support the song’s format, so the audio is converted. You allowed this in the output settings."
+    p.rooms?.length && ["Rooms", p.rooms.map(r => r.name).join(", "), "Each room is kept in step by adding or leaving out a few samples now and then, so this is not bit-perfect."],
+    p.output?.kind !== "network" && p.volume != null && (p.volume < 100 || p.rooms?.length > 0) && ["Volume", `${p.volume}%`, p.output?.has_volume ? "Set in the sound card itself." : "Calculated, with dither. For untouched samples, turn off “Volume control” under “Play on”."],
+    ["Output", p.output?.name || "", o.network ? `The ${o.network} fetches and decodes the song itself.` : o.converted && !s.source.dsd ? "This output does not support the song’s format, so the audio is converted. You allowed this in the output settings."
       : p.output?.id?.endsWith("|browser") ? "The browser and this device’s own mixer control the final format."
       : o.shared ? "The desktop mixer controls the final format and may resample."
         : `${khz(o.rate)}, ${o.bits}-bit${o.exact && !effectsOn() ? ". The hardware receives exactly what is in the file." : ""}`],
@@ -131,6 +135,7 @@ function volume() {
   el.update = () => {
     const v = store.player.volume;
     el.hidden = v == null;
+    input.title = store.player.rooms?.length ? "Volume of all rooms. Each room has its own under “Play on”." : "Volume";
     if (v != null && !timer) { input.value = v; input.style.setProperty("--p", `${v}%`); }
   };
   return el;
@@ -250,8 +255,8 @@ function buildBar() {
           : [h("span", { class: "t dim" }, "Nothing playing")]));
       }
       const place = p.output?.speaker && !p.output.id.endsWith("|browser") ? `${p.output.speaker_name}: ` : "";
-      out.lastChild.textContent = p.output ? place + p.output.name : "Choose output";
-      out.title = `Playing on: ${p.output?.name || "not chosen"}`;
+      out.lastChild.textContent = p.rooms?.length > 1 ? `${p.rooms.length} rooms` : p.output ? place + p.output.name : "Choose output";
+      out.title = `Playing on: ${p.rooms?.length ? p.rooms.map(r => r.name).join(", ") : p.output?.name || "not chosen"}`;
       out.classList.toggle("ask", !p.output);
       const n = p.notice;
       notice.hidden = !n || n.id === notice.dismissed;

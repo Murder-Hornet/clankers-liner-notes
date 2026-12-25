@@ -38,6 +38,14 @@ ENGINE = next((str(p) for p in (Path("/usr/lib/liner-desktop"), Path(__file__).r
                if (p / "liner" / "speaker.py").exists()), None)
 
 
+if ENGINE:
+    sys.path.append(ENGINE)
+try:
+    from liner import discord as Discord
+except ImportError:
+    Discord = None
+
+
 def built():
     try:
         return os.stat(__file__).st_mtime_ns
@@ -53,7 +61,7 @@ except (OSError, ValueError):
     PACKAGE = {}
 UPDATER = Path("/usr/lib/liner-desktop/install-update")  # see packaging/install-update
 CAN_UPDATE = bool(PACKAGE and UPDATER.exists() and shutil.which("pkexec"))
-COMMANDS = {"device", "play", "upcoming", "pause", "resume", "seek", "stop", "devices", "effects"}
+COMMANDS = {"device", "play", "upcoming", "pause", "resume", "seek", "stop", "devices", "effects", "volume", "due"}
 ALONE_SECONDS = 40  # how long music goes on without word from the server; it gives up on us at 45
 
 MPRIS_XML = """<node>
@@ -287,7 +295,7 @@ class Speaker:
             return
         self.life = secrets.token_hex(8)  # tells the server whether this is still the same engine
         self.seen, self.devices, self.track, self.began = 0, None, None, time.monotonic()
-        self.effects = False
+        self.abilities = {}
         self.pipe = self.engine.get_stdin_pipe()
         lines = Gio.DataInputStream.new(self.engine.get_stdout_pipe())
         lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self._line, self.serial)
@@ -325,7 +333,8 @@ class Speaker:
             self.last = text.strip() or self.last
             return
         if e["event"] == "devices":
-            first, self.devices, self.effects = self.devices is None, e["devices"], bool(e.get("effects"))
+            first, self.devices = self.devices is None, e["devices"]
+            self.abilities = {k: bool(e.get(k)) for k in ("effects", "sync", "volume")}
             if first:
                 self._open(serial)
         elif e["event"] == "track":
@@ -366,7 +375,7 @@ class Speaker:
         self._company()
         self._explain()
         self._send(json.dumps({"id": self.id, "name": socket.gethostname(), "session": self.life, "seen": self.seen,
-                               "devices": self.devices, "effects": self.effects}))
+                               "devices": self.devices, **self.abilities}))
         if self.track:  # it may have changed while we were cut off
             self._send(self.track)
         self.on_ready()
@@ -562,7 +571,79 @@ class App(Gtk.Application):
             self.config["id"] = secrets.token_hex(8)
             self._save()
         self.speaker = Speaker(self.config["id"], self._tell, lambda: self._ready_to_play())
-        self.remote = Remote(lambda: self.mpris.changed(), lambda pos: self.mpris.seeked(pos))
+        self.remote = Remote(self._playing, lambda pos: (self.mpris.seeked(pos), self._status()))
+        self.discord = None
+        if self.config.get("discord") and Discord and self._application():
+            self.discord = Discord.Discord(self._application(), self._discord_failed)
+
+    def _playing(self):
+        self.mpris.changed()
+        self._status()
+
+    # -- Discord -----------------------------------------------------------
+
+    def _application(self):
+        return self.config.get("discord_application") or Discord.APPLICATION
+
+    def _status(self):
+        if self.discord:
+            t, on = self.remote.track(), self.remote.player.get("state") == "playing" and self.remote.player.get("stream")
+            self.discord.show(Discord.activity(t, self.remote.position(), time.time()) if t and on else None)
+
+    def _discord(self, action, _):
+        on = not self.discord
+        if on and not self._application() and not self._ask_application():
+            return
+        self._set_discord(on)
+
+    def _set_discord(self, on):
+        if self.discord:
+            self.discord.close()
+        self.discord = Discord.Discord(self._application(), self._discord_failed) if on else None
+        self.lookup_action("discord").set_state(GLib.Variant("b", on))
+        self.config["discord"] = on
+        self._save()
+        self._status()
+
+    def _discord_failed(self, text):
+        """From Discord's own thread."""
+        def tell():
+            if "client id" in text.lower():
+                self.config.pop("discord_application", None)
+            self._set_discord(False)
+            d = Gtk.MessageDialog(transient_for=self.window, modal=True, message_type=Gtk.MessageType.WARNING,
+                                  buttons=Gtk.ButtonsType.CLOSE, text="Discord did not accept this")
+            d.format_secondary_text(f"{text}\n\nThe status is switched off. Turn it on again from the menu to try another Application ID.")
+            d.run()
+            d.destroy()
+            return False
+        GLib.idle_add(tell)
+
+    def _ask_application(self):
+        """Discord wants to know which registered program is speaking."""
+        d = Gtk.Dialog(title="Show what is playing on Discord", transient_for=self.window, modal=True)
+        d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        d.add_button("Turn on", Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
+        d.set_default_response(Gtk.ResponseType.OK)
+        text = Gtk.Label(xalign=0, wrap=True, max_width_chars=56)
+        text.set_markup("Your Discord profile will show the song, artist, album and cover while music plays. The Discord app "
+                        "has to run on this computer.\n\nDiscord needs an Application ID, once:\n"
+                        "1. Open <a href='https://discord.com/developers/applications'>discord.com/developers/applications</a> "
+                        "and choose <b>New Application</b>.\n2. Name it as it should appear after “Listening to”.\n"
+                        "3. Copy the <b>Application ID</b> to here. It is not a secret.")
+        entry = Gtk.Entry(placeholder_text="Application ID, about 19 digits", activates_default=True)
+        box = d.get_content_area()
+        box.set_spacing(14)
+        box.set_property("margin", 18)
+        box.add(text)
+        box.add(entry)
+        d.show_all()
+        given = entry.get_text().strip() if d.run() == Gtk.ResponseType.OK else ""
+        d.destroy()
+        if not (given.isascii() and given.isdigit() and 15 <= len(given) <= 22):
+            return False
+        self.config["discord_application"] = given
+        return True
 
     def do_command_line(self, cmd):
         args = cmd.get_arguments()[1:]
@@ -619,6 +700,11 @@ class App(Gtk.Application):
                 share.connect("activate", self._share)
                 self.add_action(share)
                 menu.append("Allow playing on this computer", "app.share")
+            if action == "reload" and Discord:
+                status = Gio.SimpleAction.new_stateful("discord", None, GLib.Variant("b", bool(self.config.get("discord"))))
+                status.connect("activate", self._discord)
+                self.add_action(status)
+                menu.append("Show what is playing on Discord", "app.discord")
         self.set_accels_for_action("app.quit", ["<Ctrl>q"])
         self.set_accels_for_action("app.reload", ["F5", "<Ctrl>r"])
         button = Gtk.MenuButton(menu_model=menu, image=Gtk.Image.new_from_icon_name(
@@ -777,6 +863,8 @@ class App(Gtk.Application):
         self._tell()
 
     def do_shutdown(self):
+        if self.discord:
+            self.discord.close()
         self.speaker.stop()
         while GLib.MainContext.default().iteration(False):  # let the goodbye out
             pass

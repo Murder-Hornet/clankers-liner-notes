@@ -13,7 +13,7 @@ install -Dm644 liner/web/icon.svg "$root/usr/share/icons/hicolor/scalable/apps/l
 install -Dm644 liner/web/icon-192.png "$root/usr/share/icons/hicolor/192x192/apps/liner-desktop.png"
 install -Dm755 packaging/install-update "$root/usr/lib/liner-desktop/install-update"
 install -Dm644 packaging/liner-desktop.policy "$root/usr/share/polkit-1/actions/io.github.liner.desktop.policy"
-modules="alsa ape dsd effects engine parts reserve speaker stream"
+modules="alsa ape discord dsd effects engine parts reserve speaker stream sync"
 for f in __init__ $modules; do
     install -Dm644 "liner/$f.py" "$root/usr/lib/liner-desktop/liner/$f.py"
 done
@@ -41,3 +41,4 @@ Description: Desktop client for the Clanker's Liner Notes music server
 EOF
 dpkg-deb --root-owner-group --build "$root" dist/liner-desktop.deb
 cp "$root/usr/lib/liner-desktop/package.json" dist/liner-desktop.json
+packaging/build-player.sh

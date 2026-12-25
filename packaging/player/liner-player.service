@@ -1,0 +1,21 @@
+[Unit]
+Description=Clanker's Liner Notes player
+Wants=network-online.target
+After=network-online.target sound.target
+
+[Service]
+User=liner-player
+SupplementaryGroups=audio
+EnvironmentFile=-/etc/default/liner-player
+ExecStart=/usr/bin/liner-player
+StateDirectory=liner-player
+Restart=always
+RestartSec=5
+LimitRTPRIO=20
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

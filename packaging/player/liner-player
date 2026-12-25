@@ -1,0 +1,2 @@
+#!/bin/sh
+PYTHONPATH=/usr/lib/liner-player PYTHONDONTWRITEBYTECODE=1 exec /usr/bin/python3 -m liner.headless "$@"

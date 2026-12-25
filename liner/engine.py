@@ -14,7 +14,9 @@ count are written to the device as one uninterrupted stream, which is what makes
 playback gapless.
 
 The one stage that changes samples is effects.py, and only while the listener has effects
-turned on. Without them it is not called, and the path is exactly as described above.
+turned on. Without them it is not called, and the path is exactly as described above. Two more
+stay out of the way unless asked for, both in sync.py: a volume control for outputs that have
+none, and the small corrections that keep several players in step.
 
 DSD is the other exception: hardware that does not take it needs it converted to
 PCM. See dsd.py.
@@ -34,7 +36,7 @@ from collections import deque
 import numpy as np
 import soundfile as sf
 
-from . import alsa, dsd, effects, parts
+from . import alsa, dsd, effects, parts, sync
 from .ape import Ape
 from .reserve import Reservation, give_back
 
@@ -162,11 +164,17 @@ class Segment:
         self.cancelled = False
         self.committed = False  # some of it has been handed to the device
         self.announced = False
+        self.due: float | None = None  # when frame 0 is to be heard, by the shared clock
 
 
 def stream_key(info: dict) -> tuple:
     """Tracks with the same key are written as one uninterrupted stream."""
     return info["rate"], info["channels"], bool(info.get("dop"))
+
+
+def song_key(info: dict) -> tuple:
+    """The same on every player, however the song was sent there."""
+    return info.get("dsd") or (info.get("original") or info)["rate"], info["channels"]
 
 
 class Output:
@@ -309,6 +317,10 @@ class Engine:
         self.close_requested = False
         self.effects: dict | None = None
         self.effects_at = -1e9
+        self.gain = 1.0
+        self.sync = False      # playing in step with others
+        self.clock = time.monotonic  # what they agree on
+        self.steering = sync.Steering()
 
     # -- commands (called from the stdin thread) ---------------------------
 
@@ -328,9 +340,27 @@ class Engine:
             if config != self.effects:
                 self.effects, self.effects_at = config, time.monotonic()
 
-    def cmd_play(self, item: dict, position: float = 0.0, upcoming=(), paused=False, **_):
+    def cmd_due(self, token: str, due: float, **_):
+        """The exact moment a song began elsewhere, so that small differences never add up."""
         with self.cv:
-            self._load([Segment(item, position)] + [Segment(i) for i in upcoming])
+            if self.sync and self.audible and self.audible.token == token:
+                self.audible.due = due
+
+    def cmd_volume(self, percent: float | None = None, **_):
+        """In software. None is full: samples then pass untouched."""
+        with self.cv:
+            new = sync.gain(percent)
+            if new != self.gain:
+                self.gain, self.effects_at = new, time.monotonic()
+
+    def cmd_play(self, item: dict, position: float = 0.0, upcoming=(), paused=False, at: float | None = None, **_):
+        """`at` is the moment, by the shared clock, when `position` is to be heard."""
+        with self.cv:
+            self.sync = at is not None
+            first = Segment(item, position)
+            if self.sync:
+                first.due = at - position
+            self._load([first] + [Segment(i) for i in upcoming])
             self.paused = paused
             self.cv.notify_all()
 
@@ -403,7 +433,10 @@ class Engine:
         i = self.pipeline.index(self.audible)
         items = [{"token": s.token, "path": s.path} for s in self.pipeline[i:]]
         start = self.position if position is None else position
-        self._load([Segment(items[0], start)] + [Segment(x) for x in items[1:]])
+        first, due, now = Segment(items[0], start), self.audible.due, self.clock() if self.sync else None
+        if self.sync and due is not None and now is not None:  # catch up with the others
+            first.due, first.start = due, max(0.0, now - due + 1.0)
+        self._load([first] + [Segment(x) for x in items[1:]])
 
     def _recount(self):
         self.buffered = sum(len(c[1]) / c[0].info["rate"] for c in self.chunks)
@@ -480,6 +513,10 @@ class Engine:
         last_report = 0.0
 
         held: Reservation | None = None  # carried over a sample rate change
+        volume = sync.Volume()
+        steering = self.steering
+        fresh = True           # in step with others: has to find its place first
+        last: Segment | None = None  # the song before, whose end says when the next is due
 
         def close(reopening=False):
             nonlocal out, written, hw_paused, padded, held
@@ -509,7 +546,7 @@ class Engine:
                 return
             if not seg.announced:
                 seg.announced = True
-                self.emit(event="track", token=seg.token, position=self.position,
+                self.emit(event="track", token=seg.token, position=self.position, due=seg.due if self.sync else None,
                           source=seg.info, output=out.describe(seg.info))
                 last_report = time.monotonic()
             elif time.monotonic() - last_report > 0.5:
@@ -521,7 +558,7 @@ class Engine:
             """Non-blocking write that also starts the device once it is full."""
             nonlocal written
             asked = n
-            if not out.effects.idle and time.monotonic() - self.effects_at < TURNING_SECONDS:
+            if time.monotonic() - self.effects_at < TURNING_SECONDS and not (out.effects.idle and volume.idle(self.gain)):
                 keep = max(int(out.pcm.rate * CLOSE_SECONDS), 3 * out.pcm.period_frames)
                 n = min(n, max(0, keep - out.pcm.filled()))
                 if not n:
@@ -569,6 +606,43 @@ class Engine:
             time.sleep(0.005)
             return False
 
+        def in_step(seg, x, frame) -> int | None:
+            """Make sure that `frame` will be heard when it is due. Returns how many frames the
+            next slice should lose, or None after doing something else about it first."""
+            nonlocal fresh, last, taken
+            if seg is not last:
+                if seg.due is None and last:
+                    apart = 0.0 if song_key(last.info) == song_key(seg.info) else sync.GAP
+                    seg.due = last.due + last.info["duration"] + apart
+                    fresh = fresh or apart > 0
+                last = seg
+            now = self.clock()
+            if now is None or seg.due is None:
+                with self.cv:
+                    if gen == self.gen:
+                        self.cv.wait(0.02)
+                return None
+            if out.pcm.state != alsa.STATE_RUNNING:  # its delay is only known once it runs
+                silence(max(out.pcm.rate * 3 // 20, 2 * out.pcm.period_frames))
+                out.pcm.start()
+                fresh = True
+                return None
+            late = self.clock() + out.pcm.delay() / rate + trim - (seg.due + frame / rate)
+            if fresh:
+                n = round(late * rate)
+                if n < -8:
+                    silence(min(-n, rate // 10))
+                    return None
+                if n > 8:
+                    taken += min(n, len(x) - taken)
+                    return None
+                steering.reset()
+                return 0
+            k = steering.step(late, rate)
+            if k is None:
+                fresh = True
+            return k
+
         end = 0
         while True:
             with self.cv:
@@ -591,6 +665,7 @@ class Engine:
                         out.pcm.reset()
                         out.fresh_effects()
                         hw_paused = False
+                    fresh, last, volume.now = True, None, None
 
                 if not active:
                     idle_since = idle_since or time.monotonic()
@@ -654,29 +729,53 @@ class Engine:
                         raise Unsupported("Choose an audio output first.")
                     carried, held = held, None
                     out = Output(device, seg, carried)
-                    data, taken = None, 0
-                    if self.preroll_ms:
+                    data, taken, fresh = None, 0, True
+                    if self.preroll_ms and not self.sync:
                         silence(out.pcm.rate * self.preroll_ms // 1000)
                     if gen != self.gen:
                         continue
                 if data is None:
+                    lose, moved = 0, False
+                    if self.sync and not out.dop:
+                        rate, trim, was = out.pcm.rate, float((device or {}).get("trim_ms") or 0) / 1000, fresh
+                        lose = in_step(seg, x, first + taken) if taken < len(x) else None
+                        if lose is None:
+                            if taken >= len(x):
+                                taken = 0
+                                with self.cv:
+                                    if gen == self.gen and self.chunks and self.chunks[0] is chunk:
+                                        self.chunks.popleft()
+                                        self.buffered -= len(x) / seg.info["rate"]
+                                        self.cv.notify_all()
+                            continue
+                        moved, fresh = was, False
                     with self.cv:
                         if gen != self.gen or seg.cancelled:
                             continue
-                        if not seg.committed:
+                        if not seg.committed or moved:
                             seg.committed = True
-                            marks.append((written, seg, first))
-                    now = None if out.dop else self.effects
-                    if now or not out.effects.idle:
-                        x = x[taken:taken + SLICE_FRAMES]
-                        y = out.effects.run(fit_channels(x, out.channels), now)
+                            marks.append((written, seg, first + taken))
+                    now, quiet = None if out.dop else self.effects, not out.dop and not volume.idle(self.gain)
+                    size = SLICE_FRAMES if now or not out.effects.idle or quiet else len(x)
+                    if self.sync:
+                        size = sync.SLICE
+                    if lose and sync.can_stretch(x, taken, size):
+                        x, used = sync.stretch(x, taken, size, lose), size
+                        steering.did(lose / out.pcm.rate)
+                        marks.append((written + len(x), seg, first + taken + used))
                     else:
-                        x = x[taken:]
-                        y = fit_channels(x, out.channels)
+                        x = x[taken:taken + size]
+                        used = len(x)
+                    y = fit_channels(x, out.channels)
+                    if now or not out.effects.idle:
+                        y = out.effects.run(y, now)
+                    else:
                         out.effects.pass_by(y)
+                    if quiet:
+                        y = volume.run(y, self.gain, min(alsa.FORMATS[out.container][1], out.pcm.sbits or 32))
                     data = memoryview(pack(y, out.container))
                     frames, offset = len(x), 0
-                    taken += frames
+                    taken += used
                     width = len(data) // frames
                     padded = False
                 offset += push(data[offset * width:], frames - offset)

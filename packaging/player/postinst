@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+  adduser --system --group --no-create-home --home /nonexistent liner-player >/dev/null
+  adduser liner-player audio >/dev/null
+  cd /usr/lib/liner-player/liner
+  if ! { command -v cc >/dev/null &&
+         cc -O3 -fno-math-errno -fno-trapping-math -fPIC -shared -o "_effects-$(uname -m).so" effects.c; }; then
+    echo "liner-player: without a C compiler this player has no effects. Everything else works."
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    systemctl enable liner-player.service >/dev/null 2>&1 || true
+    systemctl restart liner-player.service || true
+  fi
+fi

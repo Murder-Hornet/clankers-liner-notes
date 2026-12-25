@@ -11,7 +11,7 @@ import re
 import sys
 import threading
 
-from . import alsa, effects, engine
+from . import alsa, effects, engine, sync
 from .stream import FORMATS, RemoteSource
 
 
@@ -24,6 +24,7 @@ class Speaker(engine.Engine):
     def __init__(self, emit, server: str):
         super().__init__(emit)
         self.server, self.known = server, set()
+        self.clock = sync.Clock(server)
 
     def open(self, seg):
         m = re.fullmatch(r"stream:(\d+)", seg.path)
@@ -31,14 +32,14 @@ class Speaker(engine.Engine):
             raise ValueError("Not a song on the server.")
         kind = (self.device or {}).get("transport")
         return RemoteSource(self.server, int(m[1]), kind if kind in FORMATS else FORMATS[0], seg.start,
-                            lambda: seg.cancelled or self.quit)
+                            lambda: seg.cancelled or self.quit, (self.device or {}).get("ref"))
 
     def cmd_devices(self, skip: str | None = None, **_):
         """List this computer's outputs, without keeping other commands waiting."""
         def work():
             found = alsa.list_devices(skip_probe=skip)
             self.known = {d["id"] for d in found}
-            self.emit(event="devices", devices=found, effects=effects.available)
+            self.emit(event="devices", devices=found, effects=effects.available, sync=True, volume=True)
         threading.Thread(target=work, daemon=True).start()
 
     def cmd_device(self, device: dict, preroll_ms: int = 200, **_):

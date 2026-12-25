@@ -14,11 +14,12 @@ import sys
 import tempfile
 import threading
 import time
+import time
 from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import __version__, effects, parts, receiver, stacks, stream, support, transfer
+from . import __version__, cast, effects, parts, receiver, stacks, stream, support, transfer
 from .art import ArtStore
 from .connections import connections, making, related, who
 from .db import Database
@@ -75,27 +76,27 @@ class StreamCache:
         self._locks: dict[str, asyncio.Lock] = {}
         self._few = asyncio.Semaphore(2)
 
-    async def prepare(self, track: int, path: str, device: dict, kind: str, mp3: bool) -> tuple[str, dict]:
+    async def prepare(self, track: int, path: str, device: dict, kind: str, mp3: bool, most: int = 0) -> tuple[str, dict]:
         try:
             made = os.stat(parts.file(path)).st_mtime_ns
         except OSError:
             raise web.HTTPNotFound
-        key = hashlib.sha1(f"{track} {path} {made} {kind} {mp3}".encode()).hexdigest()
+        key = hashlib.sha1(f"{track} {path} {made} {kind} {mp3}{most or ''}".encode()).hexdigest()
         async with self._locks.setdefault(key, asyncio.Lock()):
             about = self.root / f"{key}.json"
             if not (about.exists() and (self.root / key).exists()):
                 async with self._few:
-                    info = await asyncio.to_thread(self._make, key, path, device, kind, mp3)
+                    info = await asyncio.to_thread(self._make, key, path, device, kind, mp3, most)
                 about.write_text(json.dumps(info))
             os.utime(self.root / key)
             self._locks.pop(key, None)
             return key, json.loads(about.read_text())
 
-    def _make(self, key, path, device, kind, mp3) -> dict:
+    def _make(self, key, path, device, kind, mp3, most) -> dict:
         self.root.mkdir(parents=True, exist_ok=True)
         part = self.root / f"{key}.part"
         try:
-            info = stream.to_file(path, device, kind, mp3, part)
+            info = stream.to_file(path, device, kind, mp3, part, most)
             part.replace(self.root / key)
         finally:
             part.unlink(missing_ok=True)
@@ -131,6 +132,7 @@ class App:
         self.scanner = Scanner(self.db, self.art, self.notify)
         self.enricher = Enricher(self.db, self.art, self.notify, self.scanner.reindex)
         self.player = Player(self.db, self.notify, self.enricher.now_playing)
+        self.network = cast.Network(self.db, self.player.speakers, self.player._on_event, self._song_for)
         self.receiver = receiver.Receiver(self.db, self.notify, lambda: bool(self.sockets - self.displays))
 
     # -- push updates ------------------------------------------------------
@@ -233,6 +235,7 @@ class App:
 
         get("/api/info", lambda q, m: {"app": "liner", "version": __version__,
                                        "name": socket.gethostname(), "machine": machine()})
+        get("/api/clock", lambda q, m: {"now": time.monotonic()})  # what players in step agree on, see sync.py
         get("/api/player", lambda q, m: P.snapshot())
         get("/api/home", lambda q, m: L.home())
         get("/api/albums", lambda q, m: L.albums(q.get("sort", "artist"), num(q, "offset", 0, 10**9),
@@ -285,7 +288,7 @@ class App:
         post("/api/player/seek", lambda b, m: P.seek(float(b["position"])))
         post("/api/player/repeat", lambda b, m: P.set_repeat(b["mode"]))
         post("/api/player/shuffle", lambda b, m: P.set_shuffle(bool(b["on"])))
-        post("/api/player/volume", lambda b, m: P.set_volume(int(b["percent"])))
+        post("/api/player/volume", lambda b, m: P.set_volume(int(b["percent"]), b.get("id")))
 
         get("/api/devices", lambda q, m: P.devices())
         get("/api/effects", lambda q, m: {"effects": effects.EFFECTS, "own": self.db.get("effects_presets", {}), "now": self.player.effects()})
@@ -293,9 +296,13 @@ class App:
         post("/api/effects/preset", self._effects_preset)
         get("/api/bandwidth", lambda q, m: self.traffic.report(self._listener()))
         post("/api/output", lambda b, m: P.select_output(b["id"]))
+        post("/api/output/room", lambda b, m: P.set_room(b["id"], bool(b["on"])))
+        post("/api/network/find", self._find_speakers)
+        post("/api/network/forget", self._forget_speaker)
         post("/api/output/prefs", lambda b, m: P.set_output_prefs(b["id"], **{
             k: bool(b[k]) for k in ("allow_conversion", "volume_control", "dop") if k in b},
-            **({"transport": str(b["transport"])} if "transport" in b else {})))
+            **({"transport": str(b["transport"])} if "transport" in b else {}),
+            **({"trim_ms": max(-500, min(500, int(b["trim_ms"])))} if "trim_ms" in b else {})))
 
         get("/api/receiver", lambda q, m: {"receiver": R.snapshot(), "auto": R.auto})
         post("/api/receiver", lambda b, m: R.configure(b.get("host"), b.get("limit")))
@@ -316,12 +323,13 @@ class App:
         r.add_get("/ws/speaker", P.speakers.websocket)
         r.add_get("/api/tracks/{id}/stream", self._stream)
         r.add_get("/api/tracks/{id}/prepare", self._prepare)
-        r.add_get("/stream/{key}", self._stream_file)
+        r.add_get(r"/stream/{key:[0-9a-f]{40}}{kind:(\.(flac|mp3|ogg))?}", self._stream_file)
         r.add_get("/api/tracks/{id}/spectrum", self._spectrum)
         r.add_get("/art/{key}", self._art)
         r.add_get("/api/metadata/export", self._export)
         r.add_post("/api/metadata/import", self._import)
         r.add_get("/download/liner-desktop.deb", self._deb)
+        r.add_get("/download/liner-player.deb", self._headless)
         r.add_get("/", self._index)
         r.add_get("/display", self._display)
         r.add_static("/", WEB)
@@ -332,7 +340,9 @@ class App:
         if not host_allowed(request.host, self.db.get("allowed_hosts", [])):
             raise web.HTTPForbidden(text="This host name is not allowed. See README: allowed hosts.")
         origin = request.headers.get("Origin")
-        if origin and origin.split("://", 1)[-1] != request.host:
+        # Songs and covers may be fetched by a Chromecast, which is a web page of its own.
+        fetched = request.method in ("GET", "HEAD") and request.path.startswith(("/stream/", "/art/"))
+        if origin and not fetched and origin.split("://", 1)[-1] != request.host:
             raise web.HTTPForbidden(text="Cross-site requests are not allowed.")
         kind = "application/zip" if request.path == "/api/metadata/import" else "application/json"
         if request.method == "POST" and request.content_type != kind:
@@ -381,6 +391,39 @@ class App:
             self.notify(stacks=True)
         return run
 
+    def _song_for(self, track: int, kind: str, speaker) -> dict:
+        """A song as a file that a Sonos player or Chromecast can fetch. Called from its thread."""
+        t = self.db.one("SELECT t.path, t.title, t.artist, al.title AS album, al.cover FROM tracks t "
+                        "LEFT JOIN albums al ON al.id=t.album_id WHERE t.id=?", track)
+        if not t:
+            raise FileNotFoundError("The song is no longer in the library.")
+        make = self._cache.prepare(track, t["path"], {"kind": "shared"}, kind if kind != "pcm" else "flac", speaker.MP3, speaker.MOST)
+        try:
+            key, about = asyncio.run_coroutine_threadsafe(make, self.loop).result(180)
+        except web.HTTPException:
+            raise FileNotFoundError("The file is missing.") from None
+        except (OSError, RuntimeError) as e:
+            raise ValueError(str(e)) from e
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:  # our address, as the speaker sees it
+            s.connect(cast.split(speaker.host, 9))
+            here = f"http://{s.getsockname()[0]}:{self.port}"
+        end = {"flac": "flac", "mp3": "mp3", "opus": "ogg"}[about["sent"]]
+        return {"url": f"{here}/stream/{key}.{end}", "about": about, "type": StreamCache.TYPES[about["sent"]],
+                "cover": f"{here}/art/{t['cover']}?s=640" if t["cover"] else None, "info": t}
+
+    def _find_speakers(self, b, _):
+        if b.get("host"):
+            hosts = [receiver.clean_address(str(b["host"]))]
+        else:
+            hosts = receiver.neighbours()
+        return {"found": [{"ref": a["ref"], "name": a["name"]} for a in self.network.find(hosts)]}
+
+    def _forget_speaker(self, b, _):
+        ref = str(b["ref"])
+        if (self.db.get("output") or {}).get("speaker") == ref:
+            raise ValueError("Choose another output first.")
+        self.network.forget(ref)
+
     def _library_info(self):
         return {"roots": self.db.all("SELECT * FROM roots ORDER BY path"),
                 "counts": self.library.counts(), "scan": self.scanner.status,
@@ -389,6 +432,7 @@ class App:
                 "receiver_auto": self.receiver.auto,
                 "display": self.db.get("display_background", BACKGROUNDS[0]),
                 "desktop_package": self._deb_path() is not None,
+                "player_package": self._player_deb() is not None,
                 "home": str(Path.home())}
 
     def _settings(self, b, _):
@@ -426,8 +470,8 @@ class App:
         return own
 
     def _listener(self) -> str | None:
-        """The other computer or phone that is playing, if any."""
-        return (self.db.get("output") or {}).get("speaker")
+        """The other computer or phone that is playing, if any. For several rooms, the first."""
+        return next((o["speaker"] for o in self.player._outputs() if o.get("speaker")), None)
 
     def _count(self, who: str | None, size: int):
         if who and who == self._listener():  # not what a device that has just stopped playing still fetches
@@ -443,7 +487,7 @@ class App:
         if not path or not os.path.exists(parts.file(path)):
             raise web.HTTPNotFound
         who = self._listener()
-        blocks = stream.send(path, self.player.device_config(), request.query.get("format", "flac"), start)
+        blocks = stream.send(path, self.player.config_for(request.query.get("to")), request.query.get("format", "flac"), start)
         step = lambda: next(blocks, None)  # noqa: E731
         resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream", "Cache-Control": "no-store"})
         try:
@@ -651,6 +695,15 @@ class App:
             if (d / "liner-desktop.deb").exists():
                 return d / "liner-desktop.deb"
         return None
+
+    def _player_deb(self) -> Path | None:
+        p = (d := self._deb_path()) and d.with_name("liner-player.deb")
+        return p if p and p.exists() else None
+
+    async def _headless(self, _):
+        if not (p := self._player_deb()):
+            raise web.HTTPNotFound
+        return web.FileResponse(p, headers={"Content-Type": "application/vnd.debian.binary-package", "Cache-Control": "no-cache"})
 
     async def _deb(self, _):
         p = self._deb_path()

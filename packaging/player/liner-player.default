@@ -1,0 +1,7 @@
+# After a change: sudo systemctl restart liner-player
+
+# Name or address of the server, such as musicbox or 192.168.1.20. Empty: find it on this network.
+LINER_SERVER=
+
+# What to call this player, such as Kitchen. Empty: this computer's name.
+LINER_NAME=

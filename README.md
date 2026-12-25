@@ -8,6 +8,8 @@ hand. You control it from a phone, a browser, or a Linux desktop app on any comp
 
 - **Untouched audio:** gapless, and bit-perfect to the sound card for lossless files it can play. Reads FLAC, WAV, AIFF, MP3, Monkey's Audio, DSD and SACD images (DSD is converted unless your DAC takes it directly).
 - **[Plays where you are](#play-it-where-you-are):** on the server, on the computer in front of you, or on your phone, also away from home over your own VPN or SSH tunnel. Lossless, or compressed with Opus for slow connections.
+- **More rooms.** Turn a Raspberry Pi into a speaker, play in several rooms in step, or send music to Sonos and Chromecast.
+- **Discord status.** Show what is playing in your profile, if you want to.
 - **Support the artist:** a button leads to the artist's Patreon, Ko-fi, own shop, Bandcamp or website, whichever exist. You can set the link yourself, too.
 - **One album, every version:** copies in other formats, remasters and deluxe editions are stacked as one album, and its page lets you pick which to play. Copies are matched by their songs as well as their title.
 - **[Effects, if you want them](#shape-the-sound):** a dynamics expander for over-loud masters, two equalizers, tube warmth and a compressor, in any order. Off by default, and with them off not a sample is changed.
@@ -125,8 +127,8 @@ WebKitGTK 4.1, plus NumPy, python-soundfile, Jeepney and libopus to play on that
   output if you prefer to hear them anyway. It is then labelled "Converted".
 - **Shared outputs** go through PipeWire or PulseAudio, for Bluetooth or mixing with other sounds.
   The mixer may resample.
-- **Volume** is off by default. If the sound card has its own hardware control, you can turn it on
-  per output. The digital audio is not touched.
+- **Volume** is off by default, and can be turned on per output. If the sound card has its own hardware control,
+  that is used and the digital audio is not touched. Otherwise the volume is calculated, and the signal path says so.
 - **Yamaha receiver:** see below for turning the volume of the receiver itself up and down.
 - While a direct output is playing, other programs cannot use that sound card. It is handed
   back a few seconds after playback stops, or about 15 seconds after you pause.
@@ -198,6 +200,64 @@ the last minute, and in all. On a phone, tap it.
 **Away from home**, connect the phone to your own VPN (WireGuard or Tailscale, for example) and open the
 server's address as usual. If a firewall is on, allow port 4680 from the VPN's addresses as well.
 An SSH tunnel works too: `ssh -N -L 4680:127.0.0.1:4680 you@server`, then point the app at `127.0.0.1:4680`.
+
+### A speaker for another room
+
+A Raspberry Pi or other small computer with Debian, Ubuntu or Raspberry Pi OS becomes a player without a
+screen. Connect a DAC or amplifier to it and run, with your server's address:
+
+    curl -fO http://192.168.1.20:4680/download/liner-player.deb && sudo apt install ./liner-player.deb
+
+It finds the server on its network, starts with the computer and appears under **Play on**. To name it, or to
+give the server's address, edit `/etc/default/liner-player` and run `sudo systemctl restart liner-player`.
+`liner-player --list` shows its sound outputs, and `journalctl -u liner-player` what it is doing. To update it,
+run the same command again.
+
+- **Volume** is variable at first and starts at 40%. It is calculated with dither at the DAC's full resolution.
+- **Fixed level:** switch off **Volume control** for the output under **Play on**. The samples then arrive
+  untouched and at full level, so turn your amplifier down first. The same switch exists for the server's and
+  the desktop app's outputs, where the level is fixed to begin with.
+- Songs the DAC cannot play are converted. Switch that off there too if you prefer to be told.
+- If a sound card has a volume of its own that is set low, raise it once with `alsamixer` on that computer.
+
+### Several rooms in step
+
+Choose an output, then press **Add room** at others: the server's own, desktop apps and `liner-player`s, one
+output for each computer. They share one queue. The main volume moves all rooms and keeps their balance; each
+room also has its own.
+
+There is no multicast, which many Wi-Fi networks carry badly. Each player fetches the song by itself, measures
+the server's clock, and is told the moment the song starts. It compares that with what its sound card is
+playing and corrects by a few samples in two thousand when they drift apart, so rooms are in step but not bit-perfect. In tests with simulated
+sound cards that disagreed on speed, rooms stayed within 2 ms. A network that delays data more in one direction than the other adds to that.
+
+- If a room sounds late because its amplifier or TV adds a delay, set **Timing** for it.
+- A room that loses the network plays on from what it has, or rejoins at the right moment. If the first room
+  disappears, another takes over.
+- Between songs with different sample rates there is a pause of a second. DSD is converted.
+
+### Sonos and Chromecast
+
+Under **Play on**, press **Find speakers**, or enter an address. The server looks for them on its own network. They fetch each song from the server,
+so they must be able to reach its port 4680.
+
+- Sent as FLAC: up to 48 kHz for Sonos and 96 kHz for Chromecast. Higher rates are converted. MP3 (Sonos) or
+  Opus (Chromecast) can be chosen for weak Wi-Fi.
+- The next song is handed over early, so that the speaker can follow on without a gap if it supports that.
+- The volume is the speaker's own. If a Sonos player is grouped in the Sonos app, the whole group plays.
+- Effects do not apply, and they cannot play in step with other rooms here.
+
+This was built from the protocols and tested with simulated devices (`tests/fake_speakers.py`).
+
+## Discord status
+
+The desktop app can show the song, artist and cover in your Discord profile: **menu → Show what is playing on
+Discord**. It is off unless you turn it on. The Discord app has to run on the same computer.
+
+Discord needs an Application ID, once: create an application at <https://discord.com/developers/applications>,
+name it as it should appear after "Listening to", and paste its ID when asked. The ID is not a secret. If you
+distribute your own copy, put it in `APPLICATION` in `liner/discord.py` and nobody else needs one. Covers come from the
+Cover Art Archive, for albums that were identified. The status disappears when the music pauses.
 
 ## Now-playing screen
 

@@ -177,8 +177,9 @@ def _opus(src, about: dict, start: float):
     yield packets(left) + b"".join(_frame(bytes(p)) for p in enc.encode(None)) + _frame(b"")
 
 
-def to_file(path: str, device: dict, kind: str, mp3: bool, target) -> dict:
-    """The whole song as an ordinary file, for a web browser to play. Returns what is in it."""
+def to_file(path: str, device: dict, kind: str, mp3: bool, target, most: int = 0) -> dict:
+    """The whole song as an ordinary file, for a web browser or network speaker to play. Returns
+    what is in it. `most` is the highest sample rate the player takes, if it has a limit."""
     import av
     from .engine import open_source
     if kind not in FORMATS:
@@ -190,6 +191,21 @@ def to_file(path: str, device: dict, kind: str, mp3: bool, target) -> dict:
                  "duration": src.frames / src.rate, "sent": "flac"}
         if getattr(src, "dsd", None):
             about.update(dsd=src.dsd, dop=False)
+        if most and src.channels > 2:
+            raise ValueError("Network speakers play stereo only, and this song has more channels.")
+        if kind != "opus" and most and src.rate > most:
+            rate = most // 44100 * 44100 if src.rate % 44100 == 0 else most // 48000 * 48000
+            about.update(rate=rate, bits=24, original={"rate": src.rate, "bits": src.bits, "lossy": src.lossy})
+            graph = _graph(av, src.rate, "mono" if src.channels == 1 else "stereo", "flt", 0, rate)
+            with sf.SoundFile(target, "w", rate, src.channels, "PCM_24", format="FLAC") as f:
+                pts, x = 0, src.read(65536)
+                while x is not None:
+                    graph.push(_to_frame(av, x, "mono" if src.channels == 1 else "stereo", src.rate, pts) if len(x) else None)
+                    pts += len(x)
+                    for y in _pull(av, graph):
+                        f.write(y.to_ndarray().reshape(-1, src.channels))
+                    x = src.read(65536) if len(x) else None
+            return about
         if kind != "opus" or src.channels > 2:
             depth = 16 if src.bits and src.bits <= 16 else 24
             with sf.SoundFile(target, "w", min(src.rate, 655350), src.channels, f"PCM_{depth}", format="FLAC") as f:
@@ -225,12 +241,12 @@ def to_file(path: str, device: dict, kind: str, mp3: bool, target) -> dict:
         src.close()
 
 
-def _graph(av, rate: int, layout: str, fmt: str, size: int = 0):
-    """To 48 kHz with a long, steep filter."""
+def _graph(av, rate: int, layout: str, fmt: str, size: int = 0, to: int = OPUS_RATE):
+    """To another sample rate with a long, steep filter."""
     g = av.filter.Graph()
     chain = [g.add("abuffer", f"sample_rate={rate}:sample_fmt=flt:channel_layout={layout}:time_base=1/{rate}"),
-             g.add("aresample", f"{OPUS_RATE}:filter_size=64:phase_shift=10:cutoff=0.98"),
-             g.add("aformat", f"sample_fmts={fmt}:sample_rates={OPUS_RATE}:channel_layouts={layout}")]
+             g.add("aresample", f"{to}:filter_size=64:phase_shift=10:cutoff=0.98"),
+             g.add("aformat", f"sample_fmts={fmt}:sample_rates={to}:channel_layouts={layout}")]
     if size:
         chain.append(g.add("asetnsamples", f"n={size}:p=0"))
     chain.append(g.add("abuffersink"))
@@ -294,8 +310,10 @@ class _Opus:
 class RemoteSource:
     """A song on the server, read like a file. Survives short losses of the network."""
 
-    def __init__(self, server: str, track: int, kind: str, start: float = 0.0, cancelled=lambda: False):
+    def __init__(self, server: str, track: int, kind: str, start: float = 0.0, cancelled=lambda: False,
+                 ref: str | None = None):
         self.server, self.track, self.kind, self.cancelled = urlsplit(server), track, kind, cancelled
+        self.ref = ref  # which player is asking; several may be playing
         self.conn = self.body = self.opus = None
         self._connect(start)
         i = self.about
@@ -308,7 +326,8 @@ class RemoteSource:
         u = self.server
         cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
         self.conn = cls(u.hostname, u.port, timeout=8)
-        self.conn.request("GET", f"/api/tracks/{self.track}/stream?format={self.kind}&start={start!r}")
+        self.conn.request("GET", f"/api/tracks/{self.track}/stream?format={self.kind}&start={start!r}"
+                                 + (f"&to={self.ref}" if self.ref else ""))
         r = self.conn.getresponse()
         if r.status == 404:
             raise FileNotFoundError("The file is missing.")

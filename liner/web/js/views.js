@@ -903,7 +903,10 @@ export async function settings() {
         h("p", {}, h("code", {}, location.hostname === "localhost" ? `http://${store.hello?.name}.local:${location.port}` : location.origin)),
         d.desktop_package && [h("p", {}, "Linux computers: install the desktop app. It finds this server by itself and adds media keys."),
           update() && h("p", {}, `This app ${update().from ? `is version ${update().from}` : "is an older version"}; ${update().to} is available. `, btn(updateLabel(), startUpdate)),
-          h("a", { class: "btn", href: "/download/liner-desktop.deb" }, icon("download"), "Download for Linux (.deb)")]),
+          h("a", { class: "btn", href: "/download/liner-desktop.deb" }, icon("download"), "Download for Linux (.deb)")],
+        d.player_package && [h("h3", {}, "A speaker for another room"),
+          h("p", {}, "Turn a Raspberry Pi or other small computer with Debian, Ubuntu or Raspberry Pi OS into a player without a screen. Run this on it, and it appears under “Play on” by itself."),
+          h("p", {}, h("code", {}, `curl -fO ${/^(localhost|127\.)/.test(location.hostname) ? store.hello?.address : location.origin}/download/liner-player.deb && sudo apt install ./liner-player.deb`))]),
       h("p", { class: "dim" }, `Clanker's Liner Notes ${store.hello?.version || ""} on ${store.hello?.name || "this server"}`));
   };
   await draw();
@@ -938,35 +941,66 @@ export async function pickFolder(done) {
 
 // -- audio output ----------------------------------------------------------
 
+let roomsChanged = () => {};
+on("player", () => roomsChanged());
+
 export async function pickOutput() {
   const body = h("div", {}, h("p", { class: "dim" }, "Checking outputs…"));
   dialog("Play on", body, { wide: true });
+  let list = [], sliders = {};
+  const roomVolume = (id, value) => {
+    const input = h("input", { type: "range", min: "0", max: "100", value, "aria-label": "Volume", style: `--p:${value}%`, oninput: () => {
+      input.style.setProperty("--p", `${input.value}%`);
+      clearTimeout(input.timer);
+      input.timer = setTimeout(() => { input.timer = null; act("player/volume", { percent: +input.value, id }); }, 80);
+    } });
+    sliders[id] = input;
+    return h("div", { class: "volume room" }, icon("volume"), input);
+  };
+  roomsChanged = () => {  // the volumes can also be changed elsewhere
+    for (const r of [...(store.player.rooms || []), { id: store.player.output?.id, volume: store.player.rooms?.length ? null : store.player.volume }]) {
+      const el = sliders[r.id];
+      if (el?.isConnected && !el.timer && r.volume != null && +el.value !== r.volume) { el.value = r.volume; el.style.setProperty("--p", `${r.volume}%`); }
+    }
+  };
+  const room = async (id, on) => { if (await act("output/room", { id, on })) draw(); };
   const draw = async () => {
-    let list;
     try { list = await api("devices"); } catch (e) { return fill(body, h("p", {}, e.message)); }
+    sliders = {};
     const quality = d => h("div", { class: "sub" }, h("label", { class: "toggle choice" },
-      h("span", {}, h("b", {}, "Sound quality"), h("small", {}, "How the music travels from the server. Opus is lossy but needs far less data.")),
+      h("span", {}, h("b", {}, "Sound quality"), h("small", {}, d.kind === "network" ? "How the music is sent. Lossy needs less data, for weak Wi-Fi." : "How the music travels from the server. Opus is lossy but needs far less data.")),
       h("select", { onchange: e => act("output/prefs", { id: d.id, transport: e.target.value }) },
-        [["flac", "Lossless (FLAC)"], ["opus-320", "Opus 320 kbit/s"], ["opus-192", "Opus 192 kbit/s"], ["opus-128", "Opus 128 kbit/s"], !d.id.endsWith("|browser") && ["pcm", "Uncompressed"]]
+        (d.id.endsWith("|sonos") ? [["flac", "Lossless (FLAC)"], ["opus-320", "MP3 320 kbit/s"], ["opus-192", "MP3 192 kbit/s"]] : [["flac", "Lossless (FLAC)"], ["opus-320", "Opus 320 kbit/s"], ["opus-192", "Opus 192 kbit/s"], ["opus-128", "Opus 128 kbit/s"], !d.id.endsWith("|browser") && d.kind !== "network" && ["pcm", "Uncompressed"]])
           .filter(Boolean).map(([v, l]) => h("option", { value: v, selected: v === d.transport }, l)))));
+    const lead = list.find(d => d.selected), rooms = store.player.rooms || [], playing = d => d.selected || d.room;
     const row = d => {
       const caps = d.caps && d.caps.rates.length ? `up to ${khz(Math.max(...d.caps.rates))}` : "";
-      const note = [d.kind === "hardware" ? d.card : null, caps, !d.connected && "nothing connected", d.busy && "in use by another program"].filter(Boolean).join(" · ");
-      return h("div", { class: `device ${d.selected ? "on" : ""} ${d.connected ? "" : "off"}` },
-        h("button", { type: "button", class: "pick", "aria-pressed": String(d.selected), onclick: async () => { if (await act("output", { id: d.id })) draw(); } },
-          icon("speaker"), h("span", {}, h("b", {}, d.name), h("small", {}, note)), d.selected && icon("check")),
-        d.selected && d.speaker && quality(d),
-        d.selected && d.kind === "hardware" && h("div", { class: "sub" },
+      const note = [d.kind !== "shared" ? d.card : null, caps, !d.connected && (d.speaker ? "not connected" : "nothing connected"), d.busy && "in use by another program"].filter(Boolean).join(" · ");
+      const volume = rooms.length ? rooms.find(r => r.id === d.id)?.volume : d.selected ? store.player.volume : null;
+      const along = !playing(d) && d.connected && lead?.can_sync && d.can_sync && !list.some(x => playing(x) && (x.speaker || "") === (d.speaker || ""));
+      return h("div", { class: `device ${playing(d) ? "on" : ""} ${d.connected ? "" : "off"}` },
+        h("div", { class: "line" }, h("button", { type: "button", class: "pick", "aria-pressed": String(d.selected), onclick: async () => { if (await act("output", { id: d.id })) draw(); } },
+          icon("speaker"), h("span", {}, h("b", {}, d.name), h("small", {}, note)), playing(d) && icon("check")),
+          along && btn("Add room", () => room(d.id, true)),
+          rooms.length > 1 && playing(d) && btn("Take out", () => room(d.id, false)),
+          d.kind === "network" && !d.selected && btn("Forget", async () => { if (await act("network/forget", { ref: d.speaker })) draw(); })),
+        volume != null && h("div", { class: "sub" }, roomVolume(d.id, volume)),
+        playing(d) && d.speaker && quality(d),
+        playing(d) && d.can_volume && h("div", { class: "sub" }, toggle("Volume control", d.has_volume ? "Adjusts the sound card itself; the audio data is not changed. Off: fixed level."
+          : "Off: fixed level, bit-perfect, at full output. Turn your amplifier down before you turn this off.", d.volume_control, async v => { await act("output/prefs", { id: d.id, volume_control: v }); draw(); })),
+        rooms.length > 1 && playing(d) && h("div", { class: "sub" }, h("label", { class: "toggle choice" },
+          h("span", {}, h("b", {}, "Timing"), h("small", {}, "If this room sounds late, for example because its amplifier or TV adds a delay, let it play earlier.")),
+          h("select", { onchange: e => act("output/prefs", { id: d.id, trim_ms: +e.target.value }) }, [...new Set([-200, -100, -50, -30, -20, -10, 0, 10, 20, 30, 50, 80, 100, 150, 200, 300, d.trim_ms])].sort((a, b) => a - b)
+            .map(v => h("option", { value: v, selected: v === d.trim_ms }, v ? `${Math.abs(v)} ms ${v > 0 ? "earlier" : "later"}` : "As it is"))))),
+        playing(d) && d.kind === "hardware" && h("div", { class: "sub" },
           toggle("Convert songs this output cannot play", "Off: Clanker's Liner Notes tells you instead of altering the audio.", d.allow_conversion,
             v => act("output/prefs", { id: d.id, allow_conversion: v })),
           d.can_dop && toggle("Send DSD unchanged (DoP)", "Only for a DAC that plays DSD. Any other plays it as noise, so turn the volume down before you try. Off: DSD is converted to PCM.", d.dop,
-            v => act("output/prefs", { id: d.id, dop: v })),
-          d.has_volume && toggle("Hardware volume control", "Adjusts the sound card itself. The audio data is never scaled.", d.volume_control,
-            v => act("output/prefs", { id: d.id, volume_control: v }))));
+            v => act("output/prefs", { id: d.id, dop: v }))));
     };
     // One group for each computer: the one in front of you, the server, then any others.
-    const groups = new Map();
-    for (const d of list) { const k = d.speaker || ""; groups.has(k) || groups.set(k, []); groups.get(k).push(d); }
+    const groups = new Map(), network = list.filter(d => d.kind === "network");
+    for (const d of list) if (d.kind !== "network") { const k = d.speaker || ""; groups.has(k) || groups.set(k, []); groups.get(k).push(d); }
     const group = (title, ds) => {
       const direct = ds.filter(d => d.kind === "hardware").sort((a, b) => b.connected - a.connected), shared = ds.filter(d => d.kind === "shared");
       return h("section", { class: "place" }, h("h3", {}, title),
@@ -974,6 +1008,16 @@ export async function pickOutput() {
         shared.length > 0 && [h("p", { class: "dim" }, h("b", {}, "Shared. "), "Through the desktop’s mixer, alongside other sounds. The mixer may resample."), shared.map(row)],
         !ds.length && h("p", {}, "No sound hardware found."));
     };
+    const search = h("form", { class: "row find", onsubmit: async e => {
+      e.preventDefault();
+      const host = e.target.querySelector("input").value.trim(), go = e.target.querySelector("button");
+      go.disabled = true;
+      go.lastChild.textContent = "Looking…";
+      const r = await act("network/find", host ? { host } : {});
+      if (r) toast(r.found.length ? `Found ${r.found.map(f => f.name).join(", ")}` : "No Sonos or Chromecast answered on the server’s network.", { bad: !r.found.length });
+      draw();
+    } }, h("input", { type: "text", placeholder: "Address (optional)", "aria-label": "Address of a Sonos or Chromecast", spellcheck: "false", autocomplete: "off" }), h("button", { class: "btn", type: "submit" }, icon("search"), "Find speakers"));
+    const inUse = ([, ds]) => ds.some(playing), theirs = ([, ds]) => group(ds[0].speaker_name || "Another computer", ds);
     const mine = groups.get(ref), other = [...groups].filter(([k]) => k && k !== ref);
     const web = d => h("div", { class: `device ${d?.selected ? "on" : ""}` },
       h("button", { type: "button", class: "pick", "aria-pressed": String(!!d?.selected), onclick: async () => { if (await playHere()) draw(); } },
@@ -982,8 +1026,13 @@ export async function pickOutput() {
     fill(body,
       inApp ? mine ? group("This computer", mine) : window.speakerProblem && h("section", { class: "place" }, h("h3", {}, "This computer"), h("p", { class: "dim" }, window.speakerProblem))
         : h("section", { class: "place" }, web(mine?.[0]), oldApp && h("p", { class: "dim" }, "In the desktop app? Quit it completely and open it again to see this computer’s own outputs. It needs version 1.13 or newer.")),
+      other.filter(inUse).map(theirs),
       group(`${store.hello?.name || "The server"} (server)`, groups.get("") || []),
-      other.map(([, ds]) => group(ds[0].speaker_name || "Another computer", ds)));
+      other.filter(o => !inUse(o)).map(theirs),
+      h("section", { class: "place" }, h("h3", {}, "Sonos and Chromecast"),
+        h("p", { class: "dim" }, "They fetch and decode the music themselves, so this is never bit-perfect, effects do not apply, and they cannot join other rooms here."),
+        network.map(d => row({ ...d, name: d.speaker_name, card: d.name === d.card ? d.card : `${d.card} ${d.name}` })), search),
+      h("p", { class: "dim" }, "To add a room, turn a Raspberry Pi or other small computer into a player: see Settings, under Other devices."));
   };
   draw();
 }
