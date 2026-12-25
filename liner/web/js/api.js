@@ -65,6 +65,7 @@ function connect() {
     if (m.effects) { store.effects = m.effects; fire("effects", m.effects_by); }
     if (m.display) { store.display = m.display; fire("display"); }
     if (m.playlists) fire("playlists");
+    if (m.stacks) fire("stacks");
     if (m.enriched) fire("enriched", m.enriched);
   };
   ws.onclose = () => {

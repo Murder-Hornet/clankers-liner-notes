@@ -7,8 +7,9 @@ import json
 
 from . import songs
 from .db import Database, norm_artist
+from .stacks import one_each
 
-_ALBUM = """SELECT al.id, al.title, al.cover, coalesce(al.original_date, al.date) AS date,
+_ALBUM = """SELECT al.id, al.title, al.cover, coalesce(al.original_date, al.date) AS date, coalesce(al.stack, al.id) AS stack,
   ar.name AS artist, ar.id AS artist_id FROM albums al JOIN artists ar ON ar.id=al.artist_id
   WHERE EXISTS (SELECT 1 FROM tracks t WHERE t.album_id=al.id AND t.missing=0)"""
 
@@ -75,8 +76,8 @@ def _members(db: Database, t: dict, mine: set) -> tuple[list[dict], list[dict]]:
         f"SELECT id, name, mbid, image FROM artists WHERE mbid IN ({_marks(links)})", *links)}
     for mbid, link in links.items():
         ar = owned.get(mbid)
-        albums = db.all(_ALBUM + " AND (al.artist_id=? OR al.id IN (SELECT album_id FROM tracks "
-                        "WHERE artist_id=? AND missing=0)) ORDER BY date", ar["id"], ar["id"]
+        albums = one_each(db.all(_ALBUM + " AND (al.artist_id=? OR al.id IN (SELECT album_id FROM tracks "
+                        "WHERE artist_id=? AND missing=0)) ORDER BY date", ar["id"], ar["id"])
                         ) if ar and ar["id"] not in mine else []
         if albums:
             local.append({"artist_id": ar["id"], "artist": ar["name"], "image": ar["image"],
@@ -104,8 +105,8 @@ def _players(db: Database, t: dict, exclude: set) -> list[dict]:
         p["albums"].setdefault(r["album_id"], []).append((r["there"], r["there_kind"]))
     out = []
     for p in people.values():
-        albums = db.all(_ALBUM + f" AND al.id IN ({_marks(p['albums'])}) ORDER BY date",
-                        *p["albums"])
+        albums = one_each(db.all(_ALBUM + f" AND al.id IN ({_marks(p['albums'])}) ORDER BY date",
+                                 *p["albums"]))
         for a in albums:
             there = p["albums"][a["id"]]
             a["role"] = ", ".join(dict.fromkeys(role for role, _ in there))
@@ -164,7 +165,8 @@ _RANK = "CASE {0}.kind WHEN 'studio' THEN 0 WHEN 'producer' THEN 1 WHEN 'enginee
 def crew(db: Database, album_id: int) -> list[dict]:
     """Everyone credited on an album, and how many other albums here they are on."""
     return db.all(f"""SELECT w.id, w.name AS person, w.note, w.local IS NULL AS known, a.kind, a.role, a.songs, a.source,
-          (SELECT count(DISTINCT o.album_id) FROM album_who o WHERE o.who_id=w.id AND o.album_id<>a.album_id) AS others
+          (SELECT count(DISTINCT coalesce(x.stack, x.id)) FROM album_who o JOIN albums x ON x.id=o.album_id WHERE o.who_id=w.id
+            AND coalesce(x.stack, x.id)<>(SELECT coalesce(stack, id) FROM albums WHERE id=a.album_id)) AS others
         FROM album_who a JOIN who w ON w.id=a.who_id WHERE a.album_id=?
         ORDER BY {_RANK.format('a')}, a.songs DESC, a.rowid""", album_id)
 
@@ -220,8 +222,9 @@ def _shared(db: Database, albums: list[int], exclude: set, limit: int) -> list[d
         out = [p for p in out if p["id"] in keep]
     for p in out:
         ids = p["albums"]
-        rows = db.all(_ALBUM + f" AND al.id IN ({_marks(ids)}) ORDER BY date LIMIT 8", *ids)
-        p["total"] = len(ids)
+        rows = one_each(db.all(_ALBUM + f" AND al.id IN ({_marks(ids)}) ORDER BY date", *ids))
+        p["total"] = len(rows)
+        rows = rows[:8]
         p["here"] = ", ".join(p["here"][:6])
         p["albums"] = [{**a, "role": ", ".join(ids[a["id"]])} for a in rows]
     return [p for p in out if p["albums"]]
@@ -260,8 +263,8 @@ def who(db: Database, ref: int) -> dict | None:
     did: dict[int, list[dict]] = {}
     for r in db.all(f"SELECT a.* FROM album_who a WHERE a.who_id=? ORDER BY {_RANK.format('a')}", ref):
         did.setdefault(r["album_id"], []).append({"kind": r["kind"], "role": r["role"], "source": r["source"]})
-    w["albums"] = [{**a, "did": did[a["id"]]} for a in db.all(
-        _ALBUM + " AND al.id IN (SELECT album_id FROM album_who WHERE who_id=?) ORDER BY date", ref)]
+    w["albums"] = [{**a, "did": did[a["id"]]} for a in one_each(db.all(
+        _ALBUM + " AND al.id IN (SELECT album_id FROM album_who WHERE who_id=?) ORDER BY date", ref))]
     w["bands"] = db.all("SELECT m.band AS name, m.roles, m.begin, m.end, a.id AS artist_id FROM members m "
                         "LEFT JOIN artists a ON a.mbid=m.band_mbid WHERE m.person_mbid=? ORDER BY m.begin",
                         w["mbid"]) if w["mbid"] and w["kind"] == "person" else []

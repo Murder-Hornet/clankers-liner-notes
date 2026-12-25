@@ -132,6 +132,9 @@ class Database:
         """Add columns introduced after 1.0."""
         with self.write() as c:
             for table, column in (
+                ("albums", "stack INTEGER"),  # see stacks.py
+                ("albums", "preferred INTEGER"),  # chosen by the listener to stand for its stack
+                ("albums", "apart INTEGER"),  # kept out of any stack by the listener
                 ("tracks", "guessed INTEGER NOT NULL DEFAULT 0"),  # bits: 1 title, 2 artist, 4 album
                 ("albums", "identified TEXT"),  # how: tags, disc, lengths, name or manual
                 ("albums", "recorded TEXT"),

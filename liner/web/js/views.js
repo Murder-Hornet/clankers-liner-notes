@@ -47,8 +47,8 @@ export const itemMenu = (from, body, what, extra = []) => menu(from, [
 ]);
 
 export function albumCard(a, { sub, line } = {}) {
-  return h("article", { class: "card" },
-    h("a", { href: `#/album/${a.id}`, class: "cover", "aria-label": `${a.title} by ${a.artist}` }, art(a.cover, 320)),
+  return h("article", { class: a.versions > 1 ? "card stacked" : "card" },
+    h("a", { href: `#/album/${a.id}`, class: "cover", "aria-label": `${a.title} by ${a.artist}` }, art(a.cover, 320), a.versions > 1 && h("span", { class: "copies" }, count(a.versions, "version"))),
     h("button", {
       type: "button", class: "playbtn", "aria-label": `Play ${a.title}`, onclick: () => act("play", { album: a.id }),
     }, icon("play")),
@@ -84,7 +84,7 @@ const albumQuality = a => {
 
 // Columns: sort key, heading, class, cell, whether the first click sorts downwards.
 const ALBUM_COLUMNS = [
-  ["title", "Album", "name", a => [link(`/album/${a.id}`, a.title, "t"), h("span", { class: "under" }, link(`/artist/${a.artist_id}`, a.artist, "quiet"))]],
+  ["title", "Album", "name", a => [link(`/album/${a.id}`, a.title, "t"), a.versions > 1 && h("span", { class: "copies" }, count(a.versions, "version")), h("span", { class: "under" }, link(`/artist/${a.artist_id}`, a.artist, "quiet"))]],
   ["artist", "Artist", "who", a => link(`/artist/${a.artist_id}`, a.artist, "quiet")],
   ["year", "Year", "year", a => year(a.date), true],
   ["duration", "Length", "len", a => time(a.duration), true],
@@ -374,6 +374,27 @@ export async function albums(_, query) {
   return [h("header", { class: "top" }, h("h1", {}, "Albums"), h("div", { class: "row" }, viewSwitch("albums", () => load()))), ui.bar, ui.line, box];
 }
 
+/** The copies of an album in the library: pick one to see and play it. */
+function versionPicker(a) {
+  if (!a.versions.length) return null;
+  const pick = v => {
+    if (v.id === a.id) return;
+    history.replaceState(history.state, "", `#/album/${v.id}`); // so Back still leads to where you came from
+    dispatchEvent(new Event("swappage"));
+  };
+  return h("section", { class: "versions" }, h("h2", {}, `${a.versions.length} versions`),
+    h("div", { role: "radiogroup", "aria-label": "Version of this album" }, a.versions.map(v => h("button", {
+      type: "button", role: "radio", class: "version", "aria-checked": String(v.id === a.id), onclick: () => pick(v),
+    }, art(v.cover, 160), h("span", {},
+      h("b", {}, `${albumQuality(v)}${v.channels > 2 ? " surround" : ""}`, v.id === v.stack && h("small", { class: "main" }, "Shown first")),
+      h("small", {}, [year(v.released), count(v.tracks, "song"), long(v.duration)].filter(Boolean).join(" · ")),
+      h("small", { class: "dim from" }, v.dir))))));
+}
+const versionMenu = a => [
+  a.versions.length > 0 && a.stack !== a.id && ["Show this version first", async () => { if (await act(`albums/${a.id}/prefer`)) toast("This version now stands for the album"); }],
+  a.versions.length > 0 && ["Show as a separate album", async () => { if (await act(`albums/${a.id}/apart`, { on: true })) toast("Now an album of its own"); }],
+  a.apart && ["Stack with other versions", async () => { if (await act(`albums/${a.id}/apart`, { on: false })) toast("Stacked with its other versions, if there are any"); }]];
+
 export async function album({ id }) {
   const a = await api(`albums/${id}`);
   const discs = new Set(a.tracks.map(t => t.disc || 1));
@@ -394,8 +415,10 @@ export async function album({ id }) {
         h("p", { class: "meta" }, `${count(a.tracks.length, "song")}, ${long(total)} · ${kinds.length < 3 ? kinds.join(", ") : "Mixed formats"}`),
         a.enrich_state === "nomatch" && h("p", { class: "row nomatch" }, h("span", { class: "dim" }, "Not found online."), h("button", { type: "button", class: "textbtn", onclick: () => identify(a) }, "Identify album")),
         actions({ album: a.id }, a.title, [
+          ...versionMenu(a),
           ["Identify album…", () => identify(a)],
           ["Look up online again", async () => { if (await act("refresh", { kind: "album", id: a.id })) toast("Looking it up"); }]]))),
+    versionPicker(a),
     lists,
     a.about && h("section", {}, h("h2", {}, "About this album"), prose(a.about, a.about_url)),
     whoMadeIt(a),

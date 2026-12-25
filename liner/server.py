@@ -18,7 +18,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import __version__, effects, parts, receiver, stream, transfer
+from . import __version__, effects, parts, receiver, stacks, stream, transfer
 from .art import ArtStore
 from .connections import connections, making, related, who
 from .db import Database
@@ -125,6 +125,7 @@ class App:
         self.traffic = stream.Traffic()
         self._presets = threading.Lock()
         self.db = Database(data / "liner.db")
+        stacks.refresh(self.db)
         self.art = ArtStore(data / "art")
         self.library = Library(self.db)
         self.scanner = Scanner(self.db, self.art, self.notify)
@@ -243,6 +244,8 @@ class App:
             lambda q, m: self.enricher.candidates(m["id"], q.get("q", "")))
         post("/api/albums/{id}/identify",
              lambda b, m: self.enricher.identify_as(m["id"], str(b["release"])))
+        post("/api/albums/{id}/prefer", self._changes_stacks(lambda b, m: stacks.prefer(self.db, m["id"])))
+        post("/api/albums/{id}/apart", self._changes_stacks(lambda b, m: stacks.set_apart(self.db, m["id"], bool(b["on"]))))
         get("/api/artists", lambda q, m: L.artists())
         get("/api/artists/{id}", lambda q, m: L.artist(m["id"]))
         get("/api/tracks", lambda q, m: L.tracks(q.get("sort", "title"), num(q, "offset", 0, 10**9),
@@ -368,6 +371,12 @@ class App:
         def run(b, m):
             fn(b, m)
             self.notify(playlists=True)
+        return run
+
+    def _changes_stacks(self, fn):
+        def run(b, m):
+            fn(b, m)
+            self.notify(stacks=True)
         return run
 
     def _library_info(self):
@@ -609,6 +618,7 @@ class App:
             except ValueError as e:
                 return web.json_response({"error": str(e)}, status=400)
         await asyncio.to_thread(self.scanner.reindex)
+        await asyncio.to_thread(stacks.refresh, self.db)
         self.enricher.wake()
         return web.json_response(got)
 

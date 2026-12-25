@@ -20,7 +20,7 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-from . import __version__, credits, songs
+from . import __version__, credits, songs, stacks
 from .art import ArtStore
 from .db import Database, norm, norm_artist, norm_song
 from .identify import (
@@ -343,6 +343,7 @@ class Enricher:
                           (found.get("recorded"), json.dumps(story) if story else None, album_id))
         with self.db.write() as c:
             credits.save(c, album_id, extra)
+        stacks.refresh(self.db)  # it may turn out to be a copy of another one
         self._mark("album", album_id, "done")
 
     def _article(self, page: dict) -> tuple[dict, list[dict], list[dict]]:

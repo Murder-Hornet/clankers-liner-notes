@@ -7,16 +7,27 @@ import re
 import time
 from collections import defaultdict
 
+from . import stacks
 from .connections import crew
 from .db import Database
 
 _ALBUM = """SELECT al.id, al.title, al.cover, al.color, ar.name AS artist, al.artist_id,
   coalesce(al.original_date, al.date) AS date, al.genre, al.added_at, al.norm AS title_sort,
-  ar.sort AS artist_sort, n.tracks, n.duration, n.codecs, n.rate, n.bits
+  ar.sort AS artist_sort, coalesce(al.stack, al.id) AS stack, coalesce(v.versions, 1) AS versions, n.tracks, n.duration, n.codecs, n.rate, n.bits, n.channels
   FROM albums al JOIN artists ar ON ar.id=al.artist_id JOIN (
     SELECT album_id, count(*) AS tracks, sum(duration) AS duration, max(rate) AS rate,
-      max(bits) AS bits, group_concat(DISTINCT codec) AS codecs
-    FROM tracks WHERE missing=0 GROUP BY album_id) n ON n.album_id=al.id WHERE 1"""
+      max(bits) AS bits, max(channels) AS channels, group_concat(DISTINCT codec) AS codecs
+    FROM tracks WHERE missing=0 GROUP BY album_id) n ON n.album_id=al.id
+  LEFT JOIN (SELECT stack AS s, count(*) AS versions FROM albums WHERE EXISTS (SELECT 1 FROM tracks t
+    WHERE t.album_id=albums.id AND t.missing=0) GROUP BY stack) v ON v.s=al.stack WHERE 1"""
+
+
+def _once(where: str) -> str:
+    """One version of each album that meets the condition: the main one, or else the best that does."""
+    return (f"SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY stack ORDER BY id<>stack, bits DESC, rate DESC, id)"
+            f" AS nth FROM ({_ALBUM}{where})) WHERE nth=1")
+
+
 _TRACK = """SELECT t.id, t.title, t.artist, t.artist_id, t.album_id, al.title AS album, al.cover,
   t.duration, t.disc, t.track, t.rate, t.bits, t.codec, t.bitrate, t.missing
   FROM tracks t LEFT JOIN albums al ON al.id=t.album_id"""
@@ -65,16 +76,17 @@ class Library:
     def home(self) -> dict:
         db = self.db
         return {
-            "recent": db.all(_ALBUM + " AND al.id IN (SELECT t.album_id FROM plays p JOIN tracks t "
+            "recent": stacks.one_each(db.all(_ALBUM + " AND al.id IN (SELECT t.album_id FROM plays p JOIN tracks t "
                              "ON t.id=p.track_id) ORDER BY (SELECT max(p.at) FROM plays p JOIN tracks"
-                             " t ON t.id=p.track_id WHERE t.album_id=al.id) DESC LIMIT 12"),
-            "added": db.all(_ALBUM + " ORDER BY al.added_at DESC, al.id DESC LIMIT 18"),
-            "random": db.all(_ALBUM + " ORDER BY random() LIMIT 12"),
+                             " t ON t.id=p.track_id WHERE t.album_id=al.id) DESC LIMIT 36"))[:12],
+            "added": stacks.one_each(db.all(_ALBUM + " ORDER BY al.added_at DESC, al.id DESC LIMIT 54"))[:18],
+            "random": db.all(_ALBUM + f" AND al.id IN ({_once('')}) ORDER BY random() LIMIT 12"),
             "counts": self.counts(),
         }
 
     def counts(self) -> dict:
-        return self.db.one("""SELECT count(*) AS tracks, count(DISTINCT album_id) AS albums,
+        return self.db.one("""SELECT count(*) AS tracks,
+            (SELECT count(DISTINCT coalesce(al.stack, al.id)) FROM albums al JOIN tracks x ON x.album_id=al.id WHERE x.missing=0) AS albums,
             count(DISTINCT artist_id) AS artists, coalesce(sum(duration),0) AS seconds,
             (SELECT coalesce(sum(s),0) FROM (SELECT max(size) AS s FROM tracks WHERE missing=0
                 GROUP BY CASE WHEN path GLOB '*#*:*-*' THEN album_dir||'/'||size||'/'||mtime ELSE path END)) AS bytes
@@ -107,23 +119,23 @@ class Library:
 
     def albums_total(self, filters) -> dict:
         where, args = self._album_filter(filters)
-        return self.db.one(f"SELECT count(*) AS albums, coalesce(sum(duration),0) AS seconds FROM ({_ALBUM}{where})", *args)
+        return self.db.one(f"SELECT count(*) AS albums, coalesce(sum(duration),0) AS seconds FROM ({_ALBUM} AND al.id IN ({_once(where)}))", *args)
 
     def albums(self, sort="artist", offset=0, limit=120, direction=None, filters=None) -> list[dict]:
         where, args = self._album_filter(filters or {})
-        sql = _ALBUM + where
+        sql = f"{_ALBUM} AND al.id IN ({_once(where)})"
         order, usual = _SORTS.get(sort, _SORTS["artist"])
         order = order.format({"asc": "ASC", "desc": "DESC"}.get(direction, usual))
         return self.db.all(sql + f" ORDER BY {order} LIMIT ? OFFSET ?",
                            *args, limit, offset)
 
     def genres(self) -> list[dict]:
-        n: dict[str, int] = {}
-        for r in self.db.all("SELECT genre FROM albums al WHERE genre IS NOT NULL AND EXISTS "
+        n: dict[str, set] = defaultdict(set)
+        for r in self.db.all("SELECT genre, coalesce(stack, id) AS stack FROM albums al WHERE genre IS NOT NULL AND EXISTS "
                              "(SELECT 1 FROM tracks t WHERE t.album_id=al.id AND t.missing=0)"):
             for g in r["genre"].split(", "):
-                n[g] = n.get(g, 0) + 1
-        return [{"name": g, "count": c} for g, c in sorted(n.items(), key=lambda x: (-x[1], x[0]))]
+                n[g].add(r["stack"])
+        return [{"name": g, "count": len(c)} for g, c in sorted(n.items(), key=lambda x: (-len(x[1]), x[0]))]
 
     def album(self, album_id: int) -> dict | None:
         al = self.db.one("""SELECT al.*, ar.name AS artist, coalesce(al.original_date, al.date)
@@ -133,19 +145,33 @@ class Library:
         al["tracks"] = self.db.all(
             _TRACK + " WHERE t.album_id=? AND t.missing=0 ORDER BY coalesce(t.disc,1), "
             "coalesce(t.track,9999), t.path", album_id)
-        al["more"] = self.db.all(_ALBUM + " AND al.artist_id=? AND al.id<>? ORDER BY date",
-                                 al["artist_id"], album_id) if al["artist"] != "Various Artists" else []
+        al["stack"] = al["stack"] or album_id
+        al["versions"] = self.versions(album_id)
+        al["more"] = self.db.all(f"{_ALBUM} AND al.id IN ({_once(' AND al.artist_id=? AND coalesce(al.stack, al.id)<>?')}) ORDER BY date",
+                                 al["artist_id"], al["stack"]) if al["artist"] != "Various Artists" else []
         al["credits"] = crew(self.db, album_id)
         al["story"] = json.loads(al["story"] or "[]")
         return al
 
+    def versions(self, album_id: int) -> list[dict]:
+        """All copies of this album, the main one first, or nothing if there is just one."""
+        ids = stacks.members(self.db, album_id)
+        if len(ids) < 2:
+            return []
+        rows = self.db.all(_ALBUM.replace("al.genre,", "al.genre, al.label, al.dir, al.date AS released,", 1) +
+                           f" AND al.id IN ({','.join('?' * len(ids))}) ORDER BY al.id<>al.stack, n.tracks*2<max(n.tracks) OVER (), "
+                           "instr(n.codecs,'DSD')>0, n.bits DESC, n.rate DESC, n.tracks DESC, al.id", *ids)
+        for r in rows:
+            r["dir"] = r["dir"].rsplit("/", 1)[-1]
+        return rows
+
     def artists(self) -> list[dict]:
         records = defaultdict(list)  # each artist's albums, oldest first
-        for r in self.db.all("""SELECT DISTINCT t.a, al.id, al.title, al.cover, coalesce(al.original_date, al.date, '9999') AS y
+        for r in self.db.all("""SELECT DISTINCT t.a, al.id, al.title, al.cover, coalesce(al.stack, al.id) AS stack, coalesce(al.original_date, al.date, '9999') AS y
             FROM albums al JOIN (SELECT artist_id AS a, album_id FROM tracks WHERE missing=0 UNION
               SELECT x.artist_id, x.id FROM albums x JOIN tracks t ON t.album_id=x.id WHERE t.missing=0) t
             ON t.album_id=al.id ORDER BY y, al.title"""):
-            records[r["a"]].append({"id": r["id"], "title": r["title"], "cover": r["cover"]})
+            records[r["a"]].append({"id": r["id"], "title": r["title"], "cover": r["cover"], "stack": r["stack"]})
         rows = self.db.all("""SELECT ar.id, ar.name, ar.sort, ar.genres,
             coalesce(ar.image, (SELECT cover FROM albums al WHERE al.artist_id=ar.id
               AND cover IS NOT NULL LIMIT 1)) AS image,
@@ -156,16 +182,19 @@ class Library:
               SELECT al.artist_id, t.id, t.album_id, t.duration FROM tracks t JOIN albums al ON al.id=t.album_id
               WHERE t.missing=0) t ON t.a=ar.id
             GROUP BY ar.id ORDER BY ar.sort""")
-        return [{**r, "records": records[r["id"]]} for r in rows]
+        for r in rows:
+            r["records"] = stacks.one_each(records[r["id"]])
+            r["albums"] = len(r["records"])
+        return rows
 
     def artist(self, artist_id: int) -> dict | None:
         ar = self.db.one("SELECT * FROM artists WHERE id=?", artist_id)
         if not ar:
             return None
-        ar["albums"] = self.db.all(_ALBUM + " AND al.artist_id=? ORDER BY date", artist_id)
+        ar["albums"] = self.db.all(f"{_ALBUM} AND al.id IN ({_once(' AND al.artist_id=?')}) ORDER BY date", artist_id)
         ar["appears_on"] = self.db.all(
-            _ALBUM + " AND al.artist_id<>? AND al.id IN (SELECT album_id FROM tracks WHERE "
-            "artist_id=? AND missing=0) ORDER BY date", artist_id, artist_id)
+            f"{_ALBUM} AND al.id IN ({_once(' AND al.artist_id<>? AND al.id IN (SELECT album_id FROM tracks WHERE artist_id=? AND missing=0)')}) "
+            "ORDER BY date", artist_id, artist_id)
         ar["top"] = self.db.all(
             _TRACK + " LEFT JOIN plays p ON p.track_id=t.id WHERE t.artist_id=? AND t.missing=0 "
             "GROUP BY t.id HAVING count(p.at)>0 ORDER BY count(p.at) DESC LIMIT 5", artist_id)
@@ -238,7 +267,7 @@ class Library:
         if not words:
             return out
         match = " ".join(f'"{w}"*' for w in words)
-        limits = {"artist": 8, "album": 12, "track": 40}
+        limits = {"artist": 8, "album": 36, "track": 40}
         hits = {k: [r["ref"] for r in self.db.all(
             "SELECT ref FROM search WHERE search MATCH ? AND kind=? "
             "ORDER BY bm25(search, 0, 0, 10, 2) LIMIT ?", match, k, n)] for k, n in limits.items()}
@@ -253,7 +282,7 @@ class Library:
             "SELECT ar.id, ar.name, coalesce(ar.image, (SELECT cover FROM albums al WHERE "
             "al.artist_id=ar.id AND cover IS NOT NULL LIMIT 1)) AS image FROM artists ar WHERE",
             "ar.id", hits["artist"])
-        out["albums"] = load(_ALBUM + " AND", "al.id", hits["album"])
+        out["albums"] = stacks.one_each(load(_ALBUM + " AND", "al.id", hits["album"]))[:12]
         out["tracks"] = load(_TRACK + " WHERE", "t.id", hits["track"])
         return out
 
@@ -338,15 +367,17 @@ class Library:
             rows = self.db.all(base + "al.id=?" + order.format(""), int(body["album"]))
         elif "artist" in body:
             a = int(body["artist"])
-            rows = self.db.all(base + "(al.artist_id=? OR t.artist_id=?)" + order.format(
-                "coalesce(al.original_date, al.date), al.id, "), a, a)
+            once = _once(" AND (al.artist_id=? OR al.id IN (SELECT album_id FROM tracks WHERE artist_id=? AND missing=0))")
+            rows = self.db.all(base + f"(al.artist_id=? OR t.artist_id=?) AND al.id IN ({once})" + order.format(
+                "coalesce(al.original_date, al.date), al.id, "), a, a, a, a)
         elif "playlist" in body:
             rows = self.db.all("SELECT t.id FROM playlist_items i JOIN tracks t ON t.id=i.track_id "
                                "WHERE i.playlist_id=? AND t.missing=0 ORDER BY i.pos",
                                int(body["playlist"]))
         elif body.get("library"):
             return [r["id"] for r in self.db.all(
-                "SELECT id FROM tracks WHERE missing=0 ORDER BY random() LIMIT 500")]
+                "SELECT id FROM tracks WHERE missing=0 AND (album_id IS NULL OR album_id IN "
+                f"({_once('')})) ORDER BY random() LIMIT 500")]
         else:
             raise ValueError("Nothing to play was given.")
         return [r["id"] for r in rows]

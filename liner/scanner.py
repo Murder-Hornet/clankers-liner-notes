@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import parts, tags
+from . import parts, stacks, tags
 from .art import ArtStore
 from .db import Database, norm, norm_artist, norm_song
 from .identify import read_cue
@@ -118,6 +118,7 @@ class Scanner:
                 self._tell()
             self._cleanup()
             self.reindex()
+        stacks.refresh(self.db)
         if stale:
             with self.db.write() as c:  # give unmatched albums another chance
                 c.execute("UPDATE albums SET enrich_state=NULL WHERE enrich_state='nomatch'")

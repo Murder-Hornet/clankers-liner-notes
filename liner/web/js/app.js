@@ -111,5 +111,8 @@ on("scan", () => {
   if (wasRunning && !running && !/^#\/(settings|search)/.test(location.hash)) soon(100);
   wasRunning = running;
 });
+// Another version of the album on screen, or a change to how versions are shown.
+addEventListener("swappage", () => render({ keep: true }));
+on("stacks", () => { outdated(url => !url.startsWith("/settings")); if (!/^#\/(settings|search|effects)/.test(location.hash)) soon(50); });
 on("enriched", e => { outdated(url => url === `/${e.kind}/${e.id}`); if (location.hash === `#/${e.kind}/${e.id}`) soon(300);
   views.refreshRelated(e); });

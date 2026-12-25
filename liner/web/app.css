@@ -111,6 +111,25 @@ section > h2 { margin-bottom: 14px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr)); gap: 24px 20px; }
 .card { position: relative; min-width: 0; }
 .card .cover { display: block; margin-bottom: 9px; }
+/* several versions of one album */
+.stacked .cover { position: relative; }
+.stacked .cover::before, .stacked .cover::after { content: ""; position: absolute; z-index: -1; left: 5%; right: 5%; top: -5px; height: 30px; border-radius: 6px 6px 0 0; background: color-mix(in oklab, var(--dim) 55%, var(--bg)); }
+.stacked .cover::after { left: 10%; right: 10%; top: -10px; background: color-mix(in oklab, var(--dim) 30%, var(--bg)); }
+.stacked { isolation: isolate; }
+.cover .copies { position: absolute; left: 8px; bottom: 8px; padding: 2px 8px; border-radius: 999px; background: rgb(0 0 0 / .72); color: #fff; font-size: 12px; font-weight: 600; }
+.list .copies { display: block; color: var(--dim); font-size: 12.5px; }
+.versions [role=radiogroup] { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 10px; }
+.version { display: flex; gap: 12px; align-items: center; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--raise); color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.version:hover { background: var(--raise2); }
+.version[aria-checked=true] { border-color: var(--lamp); box-shadow: inset 0 0 0 1px var(--lamp); }
+.version .art { width: 52px; flex: none; }
+.version > span:last-child { display: grid; gap: 2px; min-width: 0; }
+.version small { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.version .from { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.versions { margin-bottom: 26px; }
+.version b { display: flex; gap: 8px; align-items: baseline; }
+.version .main { color: var(--lamp); font-weight: 600; }
+
 .card .t { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-weight: 600; line-height: 1.3; }
 .card .s { color: var(--dim); font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .playbtn { position: absolute; right: 8px; top: 0; margin-top: calc(100cqw - 50px); width: 42px; height: 42px; border-radius: 50%; background: var(--lamp); color: var(--on-lamp); display: grid; place-items: center; opacity: 0; transition: opacity .12s; }

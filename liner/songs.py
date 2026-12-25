@@ -104,7 +104,15 @@ def versions(db: Database, where: str, args, skip: set, limit: int) -> list[dict
                             "why": why, "mine": m["title"], "cover_here": m["is_cover"]})
                 break
     out.sort(key=lambda r: (r["mine"], r["date"] or "9999", r["id"]))
-    return out[:limit]
+    # A song on several copies of the same album counts once.
+    stack = {r["id"]: r["stack"] for r in db.all("SELECT id, coalesce(stack, id) AS stack FROM albums")} if out else {}
+    seen, once = set(), []
+    for r in out:
+        key = (r["mine"], r["artist_id"], stack.get(r["album_id"], r["id"]))
+        if key not in seen:
+            seen.add(key)
+            once.append(r)
+    return once[:limit]
 
 
 def undecided(db: Database, track_id: int) -> list[int]:

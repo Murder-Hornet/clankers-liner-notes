@@ -8,6 +8,7 @@ hand. You control it from a phone, a browser, or a Linux desktop app on any comp
 
 - **Untouched audio:** gapless, and bit-perfect to the sound card for lossless files it can play. Reads FLAC, WAV, AIFF, MP3, Monkey's Audio, DSD and SACD images (DSD is converted unless your DAC takes it directly).
 - **[Plays where you are](#play-it-where-you-are):** on the server, on the computer in front of you, or on your phone, also away from home over your own VPN or SSH tunnel. Lossless, or compressed with Opus for slow connections.
+- **One album, every version:** copies in other formats, remasters and deluxe editions are stacked as one album, and its page lets you pick which to play. Copies are matched by their songs as well as their title.
 - **[Effects, if you want them](#shape-the-sound):** a dynamics expander for over-loud masters, two equalizers, tube warmth and a compressor, in any order. Off by default, and with them off not a sample is changed.
 - **Your files, properly identified:** by tags, disc, or the number and lengths of the tracks. Your music files are only ever read.
 - **Liner notes for everything:** producers, engineers, session musicians, studios and the story behind the record.
