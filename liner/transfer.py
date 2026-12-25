@@ -21,7 +21,7 @@ APP, FORMAT = "clankers-liner-notes", 1
 ALBUM = ("title", "date", "original_date", "genre", "label", "kind", "mb_release", "mb_group", "about", "about_url",
          "recorded", "story", "identified", "enrich_state", "enriched_at", "color")
 ARTIST = ("name", "norm", "mbid", "kind", "begin", "end", "area", "genres", "bio", "bio_url", "image", "image_credit",
-          "enrich_state", "enriched_at")
+          "enrich_state", "enriched_at", "links", "links_at", "own_link")
 WHO = ("id", "kind", "name", "mbid", "page", "note", "about", "about_url", "image", "begin", "end", "area", "fetched_at")
 TABLES = {"members": ("band_mbid", "band", "person_mbid", "person", "roles", "begin", "end"),
           "people": ("mbid", "name", "fetched_at"), "works": ("mbid", "title", "writers", "versions", "fetched_at"),

@@ -173,16 +173,20 @@ def crew(db: Database, album_id: int) -> list[dict]:
 
 def making(db: Database, track_id: int) -> dict:
     """Where and by whom the playing song was made: its own credits first, then its album's."""
-    t = db.one("SELECT t.album_id, al.recorded, al.about_url, al.title FROM tracks t JOIN albums al ON al.id=t.album_id "
-               "WHERE t.id=?", track_id)
+    t = db.one("SELECT t.album_id, al.recorded, al.about_url, al.title, t.composer, w.writers FROM tracks t "
+               "JOIN albums al ON al.id=t.album_id LEFT JOIN works w ON w.mbid=t.work_id WHERE t.id=?", track_id)
     if not t:
         return {}
     own = db.all("SELECT c.person, group_concat(c.role, ', ') AS role, c.kind, w.id, w.note, w.local IS NULL AS known "
                  "FROM credits c JOIN who w ON w.mbid=c.person_mbid AND w.kind=CASE c.kind WHEN 'studio' THEN 'studio' ELSE "
                  "'person' END WHERE c.track_id=? AND c.kind IN ('studio','producer','engineer') "
                  "GROUP BY c.person_mbid, c.kind ORDER BY c.rowid", track_id)
-    album = [c for c in crew(db, t["album_id"]) if c["source"] == "Wikipedia" or not own]
+    everyone = crew(db, t["album_id"])
+    album = [c for c in everyone if c["source"] == "Wikipedia" or not own]
     out = {"recorded": t["recorded"], "url": t["about_url"], "album": t["title"], "album_id": t["album_id"]}
+    # A songwriter who is also credited on this very record is certainly the same person.
+    pages = {norm_artist(c["person"]): c["id"] for c in everyone if c["known"] and c["kind"] != "studio"}
+    out["writer"] = [{"person": n, "id": pages.get(norm_artist(n)), "known": norm_artist(n) in pages} for n in songs.writer_names(t)]
     for kind in ("studio", "producer", "engineer"):
         mine = [c for c in own if c["kind"] == kind]
         out[kind] = [{**c, "scope": "song"} for c in mine] or [

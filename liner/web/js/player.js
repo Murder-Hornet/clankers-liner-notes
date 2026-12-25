@@ -3,6 +3,7 @@ import { act, api, current, on, position, setReceiver, store } from "./api.js";
 import { art, btn, dialog, fill, grip, h, icon, iconBtn, khz, menu, sentAs, sortable, time, toast, year } from "./ui.js";
 import { effectsOn } from "./effects.js";
 import { effectNames } from "./rack.js";
+import { supportButton } from "./support.js";
 import { addToPlaylist, artistLink, markPlaying, pickOutput, pref } from "./views.js";
 
 const $ = id => document.getElementById(id);
@@ -407,7 +408,8 @@ function linksView() {
   const empty = !c.count && !c.elsewhere.length && !c.recorded_by.length && !c.credits.length && !hasMaking(c.making);
   return [
     h("p", { class: "for" }, "For ", h("b", {}, t.title)),
-    c.writers.length > 0 && h("p", { class: "dim" }, c.is_cover ? `A cover. Written by ${names(c.writers)}.` : `Written by ${names(c.writers)}.`),
+    c.is_cover && h("p", { class: "dim" }, "This is a cover."),
+    t.artist_id && supportButton(t.artist_id),
     empty && h("p", { class: "empty" }, "No connections found yet. Clanker's Liner Notes checks MusicBrainz the first time a song plays, so more can appear in a moment."),
     madeOf(c.making),
     c.versions.length > 0 && h("section", {}, h("h3", {}, "Other recordings of this song"),
@@ -427,14 +429,14 @@ function linksView() {
   ];
 }
 const makerLink = (kind, p) => h("a", { class: "maker", href: `#/${kind === "studio" ? "studio" : "person"}/${p.id}`, onclick: leave }, p.name || p.person);
-const hasMaking = m => !!m && !!(m.recorded || m.studio?.length || m.producer?.length || m.engineer?.length);
+const hasMaking = m => !!m && !!(m.writer?.length || m.recorded || m.studio?.length || m.producer?.length || m.engineer?.length);
 /** Where, when and by whom the playing song was made. */
 function madeOf(m) {
   if (!hasMaking(m)) return null;
   const people = (label, xs, kind) => xs?.length > 0 && h("li", {}, h("small", {}, label),
     h("span", {}, xs.flatMap((p, i) => [i > 0 && ", ", p.known ? makerLink(kind, p) : p.person])));
   return h("section", {}, h("h3", {}, "How it was made"), h("ul", { class: "making" },
-    people("Studio", m.studio, "studio"), m.recorded && h("li", {}, h("small", {}, "Recorded"), h("span", {}, m.recorded)),
+    people(m.writer?.length > 1 ? "Songwriters" : "Songwriter", m.writer, "person"), people("Studio", m.studio, "studio"), m.recorded && h("li", {}, h("small", {}, "Recorded"), h("span", {}, m.recorded)),
     people("Producer", m.producer, "producer"), people("Engineer", m.engineer, "engineer")),
   h("p", {}, h("a", { class: "maker", href: `#/album/${m.album_id}`, onclick: leave }, "Full credits and the story")));
 }

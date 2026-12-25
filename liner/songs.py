@@ -36,10 +36,14 @@ def likeness(a: list[int], b: list[int]) -> float:
     return len(set(a) & set(b)) / min(len(a), len(b))
 
 
-def writers(row: dict) -> set[str]:
+def writer_names(row: dict) -> list[str]:
     """Songwriters as MusicBrainz lists them, or else as the file's composer tag does."""
     names = json.loads(row["writers"] or "[]") or re.split(r"[;,/|\n]|\s&\s|\sand\s", row["composer"] or "")
-    return {n for x in names if x.strip() and (n := norm(x)) not in _NOBODY}
+    return list({norm(x): x.strip() for x in names if x.strip() and norm(x) not in _NOBODY}.values())
+
+
+def writers(row: dict) -> set[str]:
+    return {norm(x) for x in writer_names(row)}
 
 
 def _same_person(a: str, b: str) -> bool:

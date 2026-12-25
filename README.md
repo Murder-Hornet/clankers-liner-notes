@@ -8,6 +8,7 @@ hand. You control it from a phone, a browser, or a Linux desktop app on any comp
 
 - **Untouched audio:** gapless, and bit-perfect to the sound card for lossless files it can play. Reads FLAC, WAV, AIFF, MP3, Monkey's Audio, DSD and SACD images (DSD is converted unless your DAC takes it directly).
 - **[Plays where you are](#play-it-where-you-are):** on the server, on the computer in front of you, or on your phone, also away from home over your own VPN or SSH tunnel. Lossless, or compressed with Opus for slow connections.
+- **Support the artist:** a button leads to the artist's Patreon, Ko-fi, own shop, Bandcamp or website, whichever exist. You can set the link yourself, too.
 - **One album, every version:** copies in other formats, remasters and deluxe editions are stacked as one album, and its page lets you pick which to play. Copies are matched by their songs as well as their title.
 - **[Effects, if you want them](#shape-the-sound):** a dynamics expander for over-loud masters, two equalizers, tube warmth and a compressor, in any order. Off by default, and with them off not a sample is changed.
 - **Your files, properly identified:** by tags, disc, or the number and lengths of the tracks. Your music files are only ever read.
@@ -240,6 +241,7 @@ picking a song plays it at once, adds it to the queue, or plays it next.
 dates) and Wikipedia (biographies, personnel, recording details, album articles). Songs whose title another
 artist in the library also uses are looked up on [LRCLIB](https://lrclib.net), to compare their lyrics. Only artist names,
 album and song titles, and public IDs are sent.
+To find an artist's shop, the server also reads the front page of the official website that MusicBrainz lists.
 MusicBrainz allows one request a second and Wikipedia ten a minute, so a large library takes hours
 the first time. Giving a contact address in Settings, which is optional and is sent to those sites,
 raises the Wikipedia limit to 200; whatever is

@@ -1,2 +1,2 @@
 """Clanker's Liner Notes: a self-hosted, bit-perfect network jukebox."""
-__version__ = "1.18.0"
+__version__ = "1.19.0"

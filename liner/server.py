@@ -18,7 +18,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import __version__, effects, parts, receiver, stacks, stream, transfer
+from . import __version__, effects, parts, receiver, stacks, stream, support, transfer
 from .art import ArtStore
 from .connections import connections, making, related, who
 from .db import Database
@@ -248,6 +248,8 @@ class App:
         post("/api/albums/{id}/apart", self._changes_stacks(lambda b, m: stacks.set_apart(self.db, m["id"], bool(b["on"]))))
         get("/api/artists", lambda q, m: L.artists())
         get("/api/artists/{id}", lambda q, m: L.artist(m["id"]))
+        get("/api/artists/{id}/support", lambda q, m: self._support(m["id"]))
+        post("/api/artists/{id}/support", self._set_support)
         get("/api/tracks", lambda q, m: L.tracks(q.get("sort", "title"), num(q, "offset", 0, 10**9),
                                                  num(q, "limit", 200), q.get("dir"), q))
         get("/api/tracks/total", lambda q, m: L.tracks_total(q))
@@ -580,6 +582,24 @@ class App:
 
     async def _index(self, _):
         return web.FileResponse(WEB / "index.html")
+
+    def _support(self, ref: int):
+        ar = self.db.one("SELECT id, name, norm, links, links_at, own_link FROM artists WHERE id=?", ref)
+        if not ar:
+            return None
+        if not ar["links_at"] and self.db.get("online", True):
+            self.enricher.want_links(ref)
+        return {"id": ref, "name": ar["name"], "own": ar["own_link"], "links": support.shown(ar)}
+
+    def _set_support(self, b, m):
+        url = str(b.get("url") or "").strip()
+        if url and "://" not in url:
+            url = "https://" + url
+        if url and not support.valid(url):
+            raise ValueError("Enter a web address, such as https://www.patreon.com/name.")
+        with self.db.write() as c:
+            c.execute("UPDATE artists SET own_link=? WHERE id=?", (url or None, m["id"]))
+        self.notify(enriched={"kind": "support", "id": m["id"]})
 
     def _who(self, ref: int):
         w = who(self.db, ref)

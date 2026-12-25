@@ -1,6 +1,7 @@
 // Every page in the main column.
 import { act, api, current, on, store, setReceiver } from "./api.js";
 import { startUpdate, update, updateLabel } from "./update.js";
+import { changeSupport, supportButton } from "./support.js";
 import { inApp, label, oldApp, playHere, ref } from "./here.js";
 import {
   art, askText, btn, confirm, count, dialog, fill, grip, h, icon, iconBtn, khz, long, menu, quality, sortable, time, toast, year,
@@ -417,7 +418,7 @@ export async function album({ id }) {
         actions({ album: a.id }, a.title, [
           ...versionMenu(a),
           ["Identify album…", () => identify(a)],
-          ["Look up online again", async () => { if (await act("refresh", { kind: "album", id: a.id })) toast("Looking it up"); }]]))),
+          ["Look up online again", async () => { if (await act("refresh", { kind: "album", id: a.id })) toast("Looking it up"); }]]), a.artist !== "Various Artists" && supportButton(a.artist_id))),
     versionPicker(a),
     lists,
     a.about && h("section", {}, h("h2", {}, "About this album"), prose(a.about, a.about_url)),
@@ -575,7 +576,8 @@ export async function artist({ id }) {
     h("header", { class: "hero" }, art(a.image || a.albums[0]?.cover, 640, "big round", ""),
       h("div", {}, h("h1", {}, a.name), h("p", { class: "meta" }, facts.join(" · ")),
         actions({ artist: a.id }, a.name, [
-          ["Look up online again", async () => { if (await act("refresh", { kind: "artist", id: a.id })) toast("Looking it up"); }]]))),
+          ["Change support link…", () => changeSupport(a.id)],
+          ["Look up online again", async () => { if (await act("refresh", { kind: "artist", id: a.id })) toast("Looking it up"); }]]), supportButton(a.id))),
     a.top.length > 0 && h("section", {}, h("h2", {}, "Most played here"), trackList(a.top, { cover: true, artist: false, play: playFrom(a.top) })),
     a.albums.length > 0 && h("section", {}, h("h2", {}, "Albums"), grid(a.albums, {})),
     a.appears_on.length > 0 && h("section", {}, h("h2", {}, "Appears on"), grid(a.appears_on)),

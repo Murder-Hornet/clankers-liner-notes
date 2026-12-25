@@ -20,7 +20,7 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-from . import __version__, credits, songs, stacks
+from . import __version__, credits, songs, stacks, support
 from .art import ArtStore
 from .db import Database, norm, norm_artist, norm_song
 from .identify import (
@@ -146,7 +146,7 @@ class Enricher:
         jobs = [("album", t["album_id"]), ("artist", t["owner"])]
         if t["artist_id"] != t["owner"]:
             jobs.append(("artist", t["artist_id"]))
-        jobs += [("words", track_id), ("versions", track_id), ("bands", t["artist_id"]), ("crew", t["album_id"])]
+        jobs += [("links", t["artist_id"]), ("words", track_id), ("versions", track_id), ("bands", t["artist_id"]), ("crew", t["album_id"])]
         self._urgent = deque(jobs)
         self._wake.set()
 
@@ -202,6 +202,8 @@ class Enricher:
                           (state, time.time(), ref))
             elif kind == "person":
                 c.execute("INSERT OR REPLACE INTO people VALUES (?,?,?)", (ref, None, time.time()))
+            elif kind == "links":
+                c.execute("UPDATE artists SET links_at=? WHERE id=?", (time.time(), ref))
             elif kind == "who":
                 c.execute("UPDATE who SET fetched_at=? WHERE id=?", (time.time(), ref))
         if kind in ("album", "artist"):
@@ -239,7 +241,10 @@ class Enricher:
             return "person", person
         who = self.db.value("SELECT w.id FROM who w JOIN album_who a ON a.who_id=w.id WHERE w.fetched_at IS NULL "
                             "AND w.local IS NULL GROUP BY w.id HAVING count(DISTINCT a.album_id)>1 LIMIT 1")
-        return ("who", who) if who else None
+        if who:
+            return "who", who
+        rest = self.db.value("SELECT id FROM artists WHERE links_at IS NULL AND enrich_state='done' LIMIT 1")
+        return ("links", rest) if rest else None
 
     # -- people and studios --------------------------------------------------
 
@@ -647,6 +652,29 @@ class Enricher:
             c.execute(f"UPDATE artists SET {','.join(k + '=?' for k in fields)} WHERE id=?",
                       (*fields.values(), artist_id))
         self._mark("artist", artist_id, "done")
+        self._save_links(artist_id, data.get("relations", []))
+
+    def _do_links(self, artist_id: int):
+        """Where to support an artist, for those looked up before this was collected."""
+        ar = self.db.one("SELECT * FROM artists WHERE id=?", artist_id)
+        if not ar or ar["links_at"]:
+            return
+        named = ar["norm"] not in ("various artists", "various", "unknown artist")
+        mbid = named and (ar["mbid"] or self._find_artist(ar))
+        data = mbid and self.web.mb(f"artist/{mbid}", inc="url-rels")
+        self._save_links(artist_id, (data or {}).get("relations", []))
+
+    def _save_links(self, artist_id: int, relations: list[dict]):
+        links = support.find(relations)
+        with self.db.write() as c:
+            c.execute("UPDATE artists SET links=?, links_at=? WHERE id=?", (json.dumps(links), time.time(), artist_id))
+        self.notify(enriched={"kind": "support", "id": artist_id})
+
+    def want_links(self, artist_id: int):
+        """Someone is looking at this artist."""
+        if ("links", artist_id) not in self._urgent:
+            self._urgent.appendleft(("links", artist_id))
+            self._wake.set()
 
     def _find_artist(self, ar: dict) -> str | None:
         found = (self.web.mb("artist", query=f"artist:{_quote(ar['name'])}", limit=5) or {}

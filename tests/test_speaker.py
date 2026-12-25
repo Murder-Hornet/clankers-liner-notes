@@ -136,6 +136,7 @@ def serve(tmp_path, monkeypatch):
 
 def choose(server, desk, transport):
     P = server.app.player
+    until(lambda: P.speakers.connected(ME))  # the greeting was sent, but may not have been read yet
     P.select_output(f"{ME}|{desk.device['id']}")
     P.set_output_prefs(f"{ME}|{desk.device['id']}", transport=transport)
     return P

@@ -132,6 +132,9 @@ class Database:
         """Add columns introduced after 1.0."""
         with self.write() as c:
             for table, column in (
+                ("artists", "links TEXT"),  # JSON: where to support them, see support.py
+                ("artists", "links_at REAL"),
+                ("artists", "own_link TEXT"),  # the same, given by the listener
                 ("albums", "stack INTEGER"),  # see stacks.py
                 ("albums", "preferred INTEGER"),  # chosen by the listener to stand for its stack
                 ("albums", "apart INTEGER"),  # kept out of any stack by the listener

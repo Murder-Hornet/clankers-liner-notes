@@ -602,3 +602,11 @@ body > .update { position: fixed; z-index: 20; left: 12px; bottom: calc(var(--ba
   .knobs { justify-content: space-between; }
   .knob { width: 80px; }
 }
+
+/* Support this artist */
+.hero .support { margin-top: 10px; }
+.support:empty { display: none; }
+.support a.btn { text-decoration: none; }
+#panel .support { margin: 4px 0 18px; }
+a.pick { color: inherit; text-decoration: none; }
+a.pick small { display: block; color: var(--dim, inherit); overflow-wrap: anywhere; }
