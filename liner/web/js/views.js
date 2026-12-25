@@ -388,7 +388,7 @@ function versionPicker(a) {
     }, art(v.cover, 160), h("span", {},
       h("b", {}, `${albumQuality(v)}${v.channels > 2 ? " surround" : ""}`, v.id === v.stack && h("small", { class: "main" }, "Shown first")),
       h("small", {}, [year(v.released), count(v.tracks, "song"), long(v.duration)].filter(Boolean).join(" · ")),
-      h("small", { class: "dim from" }, v.dir))))));
+      h("small", { class: "dim folder" }, v.dir))))));
 }
 const versionMenu = a => [
   a.versions.length > 0 && a.stack !== a.id && ["Show this version first", async () => { if (await act(`albums/${a.id}/prefer`)) toast("This version now stands for the album"); }],

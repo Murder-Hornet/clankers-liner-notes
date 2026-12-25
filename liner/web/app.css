@@ -125,7 +125,7 @@ section > h2 { margin-bottom: 14px; }
 .version .art { width: 52px; flex: none; }
 .version > span:last-child { display: grid; gap: 2px; min-width: 0; }
 .version small { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.version .from { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.version .folder { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .versions { margin-bottom: 26px; }
 .version b { display: flex; gap: 8px; align-items: baseline; }
 .version .main { color: var(--lamp); font-weight: 600; }
