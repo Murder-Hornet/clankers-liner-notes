@@ -19,7 +19,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from . import __version__, cast, effects, parts, receiver, stacks, stream, support, transfer
+from . import __version__, cast, effects, parts, receiver, stacks, stream, support, transfer, updates
 from .art import ArtStore
 from .connections import connections, making, related, who
 from .db import Database
@@ -133,6 +133,7 @@ class App:
         self.enricher = Enricher(self.db, self.art, self.notify, self.scanner.reindex)
         self.player = Player(self.db, self.notify, self.enricher.now_playing)
         self.network = cast.Network(self.db, self.player.speakers, self.player._on_event, self._song_for)
+        self.updates = updates.Updates(self.db, data, port, self.notify)
         self.receiver = receiver.Receiver(self.db, self.notify, lambda: bool(self.sockets - self.displays))
 
     # -- push updates ------------------------------------------------------
@@ -163,7 +164,7 @@ class App:
             await ws.send_str(json.dumps({
                 "hello": {"version": __version__, "name": socket.gethostname(),
                           "address": f"http://{lan_address()}:{self.port}", "desktop": self._offer()},
-                "display": self.db.get("display_background", BACKGROUNDS[0]),
+                "display": self.db.get("display_background", BACKGROUNDS[0]), "update": self.updates.snapshot(),
                 "player": await asyncio.to_thread(self.player.snapshot),
                 "scan": self.scanner.status, "receiver": self.receiver.snapshot(), "effects": self.player.effects()}))
             async for msg in ws:
@@ -180,6 +181,7 @@ class App:
         self.loop = asyncio.get_running_loop()
         self.enricher.start()
         self.receiver.start()
+        self.updates.start()
         self._tasks = [asyncio.create_task(self._periodic_scan())]
         try:
             self._discovery, _ = await self.loop.create_datagram_endpoint(
@@ -200,6 +202,7 @@ class App:
             self._discovery.close()
         self.enricher.stop()
         self.receiver.stop()
+        self.updates.stop()
         await asyncio.to_thread(self.player.close)
 
     async def _periodic_scan(self):
@@ -302,7 +305,7 @@ class App:
         post("/api/output/prefs", lambda b, m: P.set_output_prefs(b["id"], **{
             k: bool(b[k]) for k in ("allow_conversion", "volume_control", "dop") if k in b},
             **({"transport": str(b["transport"])} if "transport" in b else {}),
-            **({"trim_ms": max(-500, min(500, int(b["trim_ms"])))} if "trim_ms" in b else {})))
+            **({"trim_ms": max(-3000, min(3000, int(b["trim_ms"])))} if "trim_ms" in b else {})))
 
         get("/api/receiver", lambda q, m: {"receiver": R.snapshot(), "auto": R.auto})
         post("/api/receiver", lambda b, m: R.configure(b.get("host"), b.get("limit")))
@@ -310,6 +313,11 @@ class App:
         post("/api/receiver/step", lambda b, m: R.step(float(b["db"])))
         post("/api/receiver/mute", lambda b, m: R.mute(bool(b["on"])))
         post("/api/receiver/forget", lambda b, m: R.forget())
+
+        get("/api/update", lambda q, m: self.updates.snapshot())
+        post("/api/update/check", lambda b, m: self.updates.check())
+        post("/api/update/install", lambda b, m: self.updates.install())
+        post("/api/update/daily", lambda b, m: self.updates.set_daily(bool(b["on"])))
 
         get("/api/library", lambda q, m: self._library_info())
         get("/api/browse", lambda q, m: self._browse(q.get("path")))
@@ -433,6 +441,8 @@ class App:
                 "display": self.db.get("display_background", BACKGROUNDS[0]),
                 "desktop_package": self._deb_path() is not None,
                 "player_package": self._player_deb() is not None,
+                "players": sorted(({"name": s.name, "version": s.version} for s in list(self.player.speakers.all.values())
+                                   if s.headless and s.outbox), key=lambda p: p["name"]),
                 "home": str(Path.home())}
 
     def _settings(self, b, _):

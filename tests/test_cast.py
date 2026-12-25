@@ -75,9 +75,6 @@ def test_transport_and_volume(serve, device):  # noqa: F811
     until(lambda: len(d.deck.queue) == 1)
     P.next()
     until(lambda: d.deck.state != "PLAYING")
-    with pytest.raises(ValueError, match="in step"):
-        P.set_room(P.output()["id"], True) or P.db.set("output", None) or P.db.set(
-            "output", {"id": "x", "kind": "hardware", "name": "x"}) or P.set_room(f"{about['ref']}|{about['type']}", True)
 
 
 def test_high_resolution_is_brought_within_reach(serve, device):  # noqa: F811
@@ -133,3 +130,97 @@ def test_messages():
     assert m[:4] == len(m[4:]).to_bytes(4, "big") and cast.unpack_message(m[4:]) == {1: 0, 2: "sender-0", 3: "receiver-0", 4: "urn:x", 5: 0, 6: "é" * 100}
     with pytest.raises(ValueError):
         cast.unpack_message(m[4:30])
+
+
+# -- several at once -----------------------------------------------------
+
+
+@pytest.fixture
+def sonos_house(tmp_path):
+    house = []
+    for name in ("Kitchen", "Living room", "Bath"):
+        (tmp_path / name).mkdir()
+        FakeSonos(tmp_path / name, name=name, house=house)
+    yield house
+    for d in house:
+        d.close()
+
+
+def by_name(P):
+    return {d["speaker_name"]: d for d in P.devices() if d["kind"] == "network"}
+
+
+def test_ticked_sonos_players_play_together(serve, sonos_house):  # noqa: F811
+    s = serve((noise(44100 * 40, 16), 44100, "PCM_16"), (noise(44100 * 40, 16), 44100, "PCM_16"))
+    kitchen, living, bath = sonos_house
+    bath.leader = living  # as somebody left them in the Sonos app
+    s.app.network.find([kitchen.host])
+    P, ids = s.app.player, {k: d["id"] for k, d in by_name(s.app.player).items()}
+    assert set(ids) == {"Kitchen", "Living room", "Bath"}
+    P.select_output(ids["Living room"])
+    P.play(s.ids)
+    until(lambda: living.deck.state == "PLAYING")
+    assert bath.leader is bath  # only what is ticked plays
+    P.set_room(ids["Kitchen"], True)
+    until(lambda: kitchen.leader is living)
+    assert [a for a, _ in living.deck.log].count("SetAVTransportURI") == 1  # the music was not interrupted
+    until(lambda: len(r := P.snapshot()["rooms"]) == 2 and all(x["volume"] == 20 for x in r))
+    P.set_volume(55, ids["Kitchen"])
+    until(lambda: kitchen.deck.level == 55)
+    assert living.deck.level == 20
+    living.deck.level, kitchen.deck.level = 30, 44  # on the players themselves
+    until(lambda: [r["volume"] for r in P.snapshot()["rooms"]] == [30, 44])
+    P.next()
+    until(lambda: living.deck.queue and living.deck.state == "PLAYING" and P.stream)
+    assert kitchen.leader is living and not kitchen.deck.fetched
+    P.pause()
+    until(lambda: living.deck.state == "PAUSED_PLAYBACK")
+    P.resume()
+    until(lambda: living.deck.state == "PLAYING")
+    P.set_room(ids["Living room"], False)  # the one that leads leaves
+    until(lambda: kitchen.leader is kitchen and kitchen.deck.state == "PLAYING" and living.deck.state == "STOPPED")
+    assert P.state == "playing" and not P.snapshot()["rooms"]
+    P.set_room(ids["Bath"], True)
+    until(lambda: bath.leader is kitchen)
+    P.set_room(ids["Bath"], False)
+    until(lambda: bath.leader is bath)
+    assert P.state == "playing" and kitchen.deck.state == "PLAYING"
+
+
+def test_sonos_chromecast_and_a_player_together(serve, sonos_house, tmp_path, monkeypatch):  # noqa: F811
+    from test_rooms import Pi
+    from test_sync import Card
+    Card.log = {}
+    monkeypatch.setattr("liner.alsa.Pcm", Card)
+    s = serve((noise(44100 * 5, 16), 44100, "PCM_16"), (noise(44100 * 4, 24), 44100, "PCM_24"), (noise(48000 * 6, 16), 48000, "PCM_16"))
+    (tmp_path / "cc").mkdir()
+    cc, kitchen = FakeChromecast(tmp_path / "cc"), sonos_house[0]
+    cc.deck.slow, kitchen.deck.slow = 0.8, 0.3
+    s.app.network.find([kitchen.host, cc.host])
+    P, ids = s.app.player, {k: d["id"] for k, d in by_name(s.app.player).items()}
+    pi = Pi(s.url, "attic", "cccccccccccccccc", 0)
+    try:
+        until(lambda: P.speakers.connected("cccccccccccccccc"))
+        P.select_output(ids["Kitchen"])
+        P.play(s.ids)
+        until(lambda: kitchen.deck.state == "PLAYING")
+        P.set_room(pi.id, True)
+        P.set_room(next(i for n, i in ids.items() if n.startswith("Chromecast")), True)
+        assert P.output()["id"] == pi.id and P.state == "playing"  # the one that keeps time leads now
+        P.play(s.ids)
+        apart = []
+
+        def look():
+            now = P._now()
+            if P.stream and 1 < now < P.stream["source"]["duration"] - 0.7 and len(kitchen.deck.queue) and len(cc.deck.queue):
+                apart.append((P.index, round(kitchen.deck.now() - now, 2), round(cc.deck.now() - now, 2), round(now, 2)))
+            return P.ended
+        until(look, 30)
+        assert {a[0] for a in apart} == {0, 1, 2}, apart  # also past the change of sample rate
+        worst = [a for a in apart if max(abs(a[1]), abs(a[2])) > 0.35]
+        assert not worst, (len(apart), worst[:3], worst[-3:], [b for a, b in zip(apart, apart[1:]) if abs(a[1] - b[1]) + abs(a[2] - b[2]) > 0.1])
+        until(lambda: kitchen.deck.state == "STOPPED" and cc.deck.state == "STOPPED")
+    finally:
+        pi.leave()
+        cc.close()
+        time.sleep(0.3)

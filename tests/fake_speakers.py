@@ -24,6 +24,7 @@ class Deck:
 
     def __init__(self, tmp, speed=1.0):
         self.tmp, self.speed, self.queue, self.at, self.since, self.state = tmp, speed, [], 0.0, 0.0, "STOPPED"
+        self.slow = 0.0  # seconds until sound comes out
         self.fetched, self.log, self.level, self.lock = [], [], 20, threading.RLock()
 
     def load(self, url):
@@ -38,7 +39,7 @@ class Deck:
     def now(self):
         with self.lock:
             if self.state == "PLAYING":
-                t = time.monotonic()
+                t = max(self.since, time.monotonic())
                 self.at += (t - self.since) * self.speed
                 self.since = t
                 while self.queue and self.at >= self.queue[0]["seconds"]:
@@ -49,11 +50,14 @@ class Deck:
 
     def go(self, state):
         self.now()
-        self.state, self.since = state, time.monotonic()
+        self.state, self.since = state, time.monotonic() + (self.slow if state == "PLAYING" else 0)
 
 
 class FakeSonos:
-    def __init__(self, tmp, speed=1.0, name="Kitchen"):
+    def __init__(self, tmp, speed=1.0, name="Kitchen", house=None):
+        self.house = house if house is not None else []
+        self.house.append(self)
+        self.uid, self.name, self.leader = f"RINCON_{len(self.house)}", name, self
         self.deck = d = Deck(tmp, speed)
         me = self
 
@@ -69,8 +73,8 @@ class FakeSonos:
                     d.log.append((action, arg))
                     try:
                         out, code = me.do(action, arg), 200
-                    except KeyError:
-                        out, code = {"errorCode": 701}, 500
+                    except KeyError as e:
+                        out, code = {"errorCode": e.args[0] if isinstance(e.args[0], int) else 701}, 500
                 inner = "".join(f"<{k}>{str(v).replace('&', '&amp;').replace('<', '&lt;')}</{k}>" for k, v in out.items())
                 data = (f'<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:{action}Response xmlns:u="x">'
                         f"{inner}</u:{action}Response></s:Body></s:Envelope>").encode()
@@ -80,15 +84,38 @@ class FakeSonos:
                 self.wfile.write(data)
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.host = f"127.0.0.1:{self.server.server_port}"
-        self.groups = (f'<ZoneGroupState><ZoneGroups><ZoneGroup Coordinator="RINCON_1" ID="x"><ZoneGroupMember UUID="RINCON_1" '
-                       f'ZoneName="{name}" Location="http://{self.host}/xml/device_description.xml"/><ZoneGroupMember UUID="RINCON_2" '
-                       f'ZoneName="{name}" Invisible="1" Location="http://127.0.0.1:9/x"/></ZoneGroup></ZoneGroups></ZoneGroupState>')
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def groups(self):
+        out = ""
+        for g in self.house:
+            if g.leader is g:
+                out += f'<ZoneGroup Coordinator="{g.uid}" ID="x">' + "".join(
+                    f'<ZoneGroupMember UUID="{m.uid}" ZoneName="{m.name}" Location="http://{m.host}/xml/device_description.xml"/>'
+                    for m in self.house if m.leader is g) + (
+                    f'<ZoneGroupMember UUID="{g.uid}b" ZoneName="{g.name}" Invisible="1" Location="http://127.0.0.1:9/x"/></ZoneGroup>')
+        return f"<ZoneGroupState><ZoneGroups>{out}</ZoneGroups></ZoneGroupState>"
 
     def do(self, action, a):
         d = self.deck
         if action == "GetZoneGroupState":
-            return {"ZoneGroupState": self.groups}
+            return {"ZoneGroupState": self.groups()}
+        if action == "BecomeCoordinatorOfStandaloneGroup":
+            if self.leader is self:  # another one of the group takes over
+                left = [m for m in self.house if m.leader is self and m is not self]
+                for m in left:
+                    m.leader = left[0]
+            self.leader = self
+            d.queue, d.state = [], "STOPPED"
+            return {}
+        if action == "SetAVTransportURI" and a["CurrentURI"].startswith("x-rincon:"):
+            to = next(m for m in self.house if m.uid == a["CurrentURI"][9:])
+            if to.leader is not to:
+                raise KeyError(800)
+            self.leader = to
+            return {}
+        if self.leader is not self and action not in ("SetVolume", "GetVolume", "GetTransportInfo", "GetPositionInfo"):
+            raise KeyError(800)
         if action == "SetAVTransportURI":
             assert "object.item.audioItem.musicTrack" in a["CurrentURIMetaData"]
             d.now()

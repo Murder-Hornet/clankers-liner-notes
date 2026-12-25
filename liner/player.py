@@ -76,13 +76,27 @@ class Player:
         return (self.db.get("output") or {}).get("speaker")
 
     def _rooms(self) -> list[dict]:
-        """Outputs that play along with the chosen one, in step."""
+        """Outputs that play along with the chosen one."""
         return self.db.get("rooms") or []
 
     def _outputs(self) -> list[dict]:
         """Everything that plays. The first one tells us how far the music is."""
         out = self.db.get("output")
         return [out, *self._rooms()] if out else []
+
+    def _group(self) -> list[dict]:
+        """The Sonos players in use. The first one leads the others, by Sonos's own means."""
+        return [o for o in self._outputs() if o["id"].endswith("|sonos")]
+
+    def _leader(self, out: dict) -> str | None:
+        """The Sonos player that this one follows, as Sonos calls it."""
+        group = self._group()
+        if out["id"] in [o["id"] for o in group[1:]]:
+            return self._uid(group[0])
+
+    def _uid(self, out: dict) -> str | None:
+        s = self.speakers.network.get(out["speaker"])
+        return s and s.uid
 
     def _to(self, ref: str | None, cmd: str, **kw):
         if not ref:
@@ -137,6 +151,9 @@ class Player:
             kind = e["event"]
             if speaker != self._speaker():
                 room = next((o for o in self._rooms() if o.get("speaker") == speaker), None)
+                if room and kind == "volume":
+                    self._volumes[room["id"]] = e["percent"]
+                    self._changed()
                 if room and kind == "error" and e["kind"] != "decode":
                     self._say("room", f"{self._place(room)}: {e['message']}")
                     self._changed()
@@ -163,6 +180,8 @@ class Player:
                     self._due = e["due"]
                     for room in self._rooms():
                         self._to(room.get("speaker"), "due", token=e["token"], due=self._due)
+                elif (self.db.get("output") or {}).get("kind") == "network":
+                    self._due = None  # nobody keeps time
                 self._feed()
                 self._background(self.on_track, self.queue[i]["track_id"])
             elif kind == "paused":
@@ -248,6 +267,9 @@ class Player:
                           (self.queue[self.index]["track_id"], time.time()))
 
     def _item(self, q: dict, ref: str | None) -> dict:
+        if ref in self.speakers.network:  # it must know which songs the others cannot join without a gap
+            t = self.db.one("SELECT rate, channels FROM tracks WHERE id=?", q["track_id"]) or {}
+            return {"token": q["qid"], "path": f"stream:{q['track_id']}", "shape": [t.get("rate"), t.get("channels")]}
         if ref:
             return {"token": q["qid"], "path": f"stream:{q['track_id']}"}
         path = self.db.value("SELECT path FROM tracks WHERE id=?", q["track_id"])
@@ -289,13 +311,21 @@ class Player:
         self.notice = None
         self._at(position)
         together = {}
-        if self._rooms():
+        self._due = None
+        if any(not self._leader(o) for o in self._rooms()):
             together["at"] = at = time.monotonic() + LEAD
             self._due = at - position
         for out in self._outputs():
-            self._play_on(out.get("speaker"), position, **together)
+            self._play_on(out, position, **together)
 
-    def _play_on(self, ref: str | None, position: float, **together):
+    def _play_on(self, out: dict, position: float, **together):
+        ref = out.get("speaker")
+        if leader := self._leader(out):
+            return self._to(ref, "join", leader=leader)
+        if out["kind"] == "network":
+            group = self._group()
+            together["group"] = [self._uid(o) for o in group[1:]] if group and group[0]["id"] == out["id"] else []
+            together["gaps"] = self.db.get("output")["kind"] != "network"
         self._to(ref, "play", item=self._item(self.queue[self.index], ref), position=position,
                  upcoming=self._upcoming(ref), **together)
 
@@ -346,7 +376,7 @@ class Player:
                 "shuffle": self.shuffle, "position": self._now(), "ended": self.ended,
                 "stream": self.stream, "notice": self.notice,
                 "output": (out := self.output()) and {**out, "effects": self.effects_possible()}, "volume": self._loudest(),
-                "rooms": [{"id": o["id"], "name": self._place(o), "volume": self._volumes.get(o["id"]),
+                "rooms": [{"id": o["id"], "name": self._place(o), "kind": o["id"].rsplit("|", 1)[-1] if o["kind"] == "network" else "player", "volume": self._volumes.get(o["id"]),
                            "connected": not o.get("speaker") or self.speakers.connected(o["speaker"])}
                           for o in self._outputs()] if self._rooms() else [],
                 "queue": [{"qid": x["qid"], **info[x["track_id"]]} for x in q
@@ -671,7 +701,7 @@ class Player:
         ref = out.get("speaker")
         devices = alsa.list_devices(skip_probe=using.get(None))
         for s, theirs in self.speakers.list(using):
-            devices += [{**d, "id": f"{s.id}|{d['id']}", "speaker": s.id, "speaker_name": s.name, "headless": s.headless} for d in theirs]
+            devices += [{**d, "id": f"{s.id}|{d['id']}", "speaker": s.id, "speaker_name": s.name, "headless": s.headless, "version": s.version} for d in theirs]
         for o in self._outputs():
             if o.get("speaker") and not any(d["id"] == o["id"] for d in devices):
                 devices.append({**o, "connected": False, "busy": False, "caps": None})
@@ -685,6 +715,7 @@ class Player:
                 d["busy"] = False
             d["room"] = any(o["id"] == d["id"] for o in rooms)
             d["can_sync"] = self._can_sync(d)
+            d["can_join"] = d["can_sync"] or d["kind"] == "network"
             d["selected"] = d["id"] == out.get("id")
             d.update(self._with_prefs(d))
             d["can_volume"] = d["kind"] != "network" and (not d.get("speaker") or self.speakers.can(d["speaker"], "volume"))
@@ -730,18 +761,26 @@ class Player:
     def _join(self, out: dict):
         """Bring one more room in on what is playing."""
         self._send_device(out)
-        if self.state == "playing" and self._due is not None:
-            at = time.monotonic() + LEAD
-            self._play_on(out.get("speaker"), max(0.0, at - self._due), at=at)
+        if self.state == "playing" and self._leader(out):
+            self._play_on(out, 0.0)
+        elif self.state == "playing":
+            now = time.monotonic()
+            due = self._due if self._due is not None else now - self._now()
+            self._play_on(out, max(0.0, now + LEAD - due), at=now + LEAD)
 
     def _lead_on(self) -> bool:
         """The player that led is gone: let another room take its place. It may come back."""
         lead, rooms = self.db.get("output"), self._rooms()
-        there = next((o for o in rooms if not o.get("speaker") or self.speakers.connected(o["speaker"])), None)
+        there = next((o for o in self._ranked(rooms) if not o.get("speaker") or self.speakers.connected(o["speaker"])), None)
         if there:
             self.db.set("output", there)
-            self.db.set("rooms", [o for o in rooms if o is not there] + [lead])
+            self.db.set("rooms", self._ranked([o for o in rooms if o is not there] + [lead]))
         return bool(there)
+
+    @staticmethod
+    def _ranked(outputs: list[dict]) -> list[dict]:
+        """Players that keep time come first, because the first one leads."""
+        return sorted(outputs, key=lambda o: o["kind"] == "network")
 
     def set_room(self, device_id: str, on: bool):
         """Add an output to what is playing, or take it out."""
@@ -753,13 +792,16 @@ class Player:
                 if not gone or len(outputs) < 2:
                     return
                 left = [o for o in outputs if o is not gone]
+                group = self._group()
+                led = len(group) > 1 and group[0]["id"] == gone["id"]  # the other Sonos players lose their leader
+                alone = len(left) == 1 and left[0]["kind"] != "network"
                 self._to(gone.get("speaker"), "stop")
                 self.db.set("output", left[0])
                 self.db.set("rooms", left[1:])
                 if len(left) == 1:  # alone again: untouched samples, and DSD if it can
                     self._due = None
                     self._send_device()
-                if self.state == "playing" and (len(left) == 1 or gone is outputs[0]):
+                if self.state == "playing" and (alone or led or gone is outputs[0]):
                     self._start(position)
                 return self._changed()
             if not d:
@@ -771,13 +813,15 @@ class Player:
             if any(o.get("speaker") == d.get("speaker") for o in outputs):
                 raise ValueError(f"{self._place(d)} is already playing on another output. One computer can play on one at a time.")
             for o in (outputs[0], d):
-                if not self._can_sync(o):
-                    raise ValueError(f"{self._place(o)} cannot play in step with others."
-                                     + ("" if o["kind"] == "network" or o["id"].endswith("|browser") else " It needs a newer version of the app."))
-            self.db.set("rooms", [*self._rooms(), self._chosen(d)])
-            if len(outputs) == 1:
-                self._send_device()
-                self._send_device(self._chosen(d))
+                if o["kind"] != "network" and not self._can_sync(o):
+                    raise ValueError(f"{self._place(o)} cannot play together with others."
+                                     + ("" if o["id"].endswith("|browser") else " It needs a newer version of the app."))
+            first, *others = self._ranked([*outputs, self._chosen(d)])
+            self.db.set("output", first)
+            self.db.set("rooms", others)
+            if first["id"] != outputs[0]["id"] or (len(outputs) == 1 and first["kind"] != "network"):
+                for o in self._outputs():
+                    self._send_device(o)
                 if self.state == "playing":
                     self._start(position)
                 else:

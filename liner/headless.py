@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
+from . import __version__
 
 PORT = 4680
 COMMANDS = {"device", "play", "upcoming", "pause", "resume", "seek", "stop", "devices", "effects", "volume", "due"}
@@ -182,7 +183,7 @@ class Player:
 
     async def _talk(self, ws):
         self.outbox = asyncio.Queue()
-        await ws.send_json({"id": self.ref, "name": self.name, "session": self.life, "seen": self.seen, "headless": True,
+        await ws.send_json({"id": self.ref, "name": self.name, "session": self.life, "seen": self.seen, "headless": True, "version": __version__,
                             **{k: v for k, v in self.listed.items() if k != "event"}})
         self.ws = ws
         if self.track:  # it may have changed while we were cut off

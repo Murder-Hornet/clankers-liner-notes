@@ -12,6 +12,7 @@ from test_sync import Card, cards  # noqa: F401
 
 from liner import sync
 from liner.headless import Player, discover, info, normalize
+from liner.player import LEAD
 from liner.speaker import Speaker
 
 
@@ -156,13 +157,15 @@ def test_pause_seek_and_a_dropped_connection_in_step(house):
     P.resume()
     time.sleep(2.2)
     P.seek(20)
-    time.sleep(1.4)
+    time.sleep(LEAD + 0.8)  # well into the song: what is lost while everybody sets off has to be sent again
     mark = time.monotonic()
     asyncio.run_coroutine_threadsafe(b.player.ws.close(), b.loop).result(5)
     until(lambda: P.speakers.connected(B[1]))
     time.sleep(1.5)
-    assert was < 5 and 21 < P._now() < 25
+    assert was < 5 and 21 < P._now() < 26
     x, y = (np.array([t for t in p.clicks() if t > mark]) for p in (a, b))
+    if abs(x[0] - y[0]) > 0.25:  # `mark` fell between the two
+        x, y = (x[1:], y) if x[0] < y[0] else (x, y[1:])
     n = min(len(x), len(y))
     assert n >= 3 and np.abs(x[:n] - y[:n]).max() < 0.002  # and nothing was interrupted
     P.stop()

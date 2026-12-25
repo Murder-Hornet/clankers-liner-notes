@@ -2,7 +2,9 @@
 
 To the player each of these is one more engine: it takes the same commands and reports the same
 events. The speaker fetches every song from this server as an ordinary FLAC or MP3 file and
-decodes it itself, so neither bit-perfect output nor playing in step with other rooms is possible.
+decodes it itself, so bit-perfect output is not possible. Several Sonos players are joined to a group
+of their own kind and are then exactly together. Beside anything else a speaker is started at the
+right moment, which is roughly together: how long each takes to make a sound cannot be known.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import queue
 import re
 import select
@@ -24,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape
 
 log = logging.getLogger("liner.cast")
+GAP = 1.0  # seconds between songs of different sample rates when others play along, as in sync.py
 
 
 def ref_of(uid: str) -> str:
@@ -40,6 +44,8 @@ class NetworkSpeaker:
 
     MOST = 48000          # highest sample rate
     effects = sync = headless = False
+    version = None
+    SLOW = 0.3            # seconds it usually takes from being told to play until it does
     volume = True
     kind = ""
 
@@ -56,10 +62,14 @@ class NetworkSpeaker:
         self.rest: list[dict] = []
         self.state, self.level, self.count, self.quiet_until = "stopped", None, 0, 0.0
         self.closed = False
+        self.following = False            # another speaker leads, and this one only has a volume
+        self.group: list[str] = []        # those that follow this one
+        self.trim, self.due, self.gaps = 0.0, None, False  # when playing beside others: see cmd_play
+        self.later: tuple | None = None   # what follows a song that this speaker has yet to reach
         threading.Thread(target=self._run, name=f"speaker {self.name}", daemon=True).start()
 
     # -- to be provided ------------------------------------------------------
-    # start(song, position), follow(song or None), pause(), resume(), seek(position), stop(),
+    # start(song, position, at), follow(song or None), pause(), resume(), seek(position), stop(),
     # set_level(percent), look() -> {"state", "url", "position", "level"}, hang_up()
 
     def send(self, message: dict):
@@ -79,7 +89,7 @@ class NetworkSpeaker:
         failures = 0
         while True:
             try:
-                m = self.commands.get(timeout=1 if self.state != "stopped" else 10)
+                m = self.commands.get(timeout=self._patience())
             except queue.Empty:
                 m = None
             if m and m["cmd"] == "volume":  # a slider sends many; only the last one counts
@@ -103,13 +113,38 @@ class NetworkSpeaker:
             if self.closed and self.commands.empty():
                 return self.hang_up()
 
+    def _patience(self) -> float:
+        if self.state == "stopped":
+            return 1 if self.following else 10
+        if left := self._until_gap():
+            return max(0.02, min(1, left))
+        return 1
+
+    def _until_gap(self) -> float | None:
+        """Seconds until a song that cannot follow without a gap has to be started."""
+        if self.state != "playing" or self.due is None or self.next or not self.rest or not self._apart(self.rest[0]):
+            return None
+        return self.due + self.playing["about"]["duration"] - time.monotonic() or 0.001
+
+    def _apart(self, item: dict) -> bool:
+        return self.gaps and item.get("shape") != self.playing["item"].get("shape")
+
+    def _hold(self, at: float | None) -> bool:
+        """Wait for the moment to start. False if something else was asked for meanwhile."""
+        while at is not None and time.monotonic() < at:
+            if any(m["cmd"] in ("play", "stop", "join") for m in list(self.commands.queue)):
+                return False
+            time.sleep(0.01)
+        return True
+
     # -- commands ------------------------------------------------------------
 
     def cmd_device(self, device: dict, **_):
+        self.trim = device.get("trim_ms", 0) / 1000
         new = device.get("transport") or "flac"
         changed, self.transport = new != self.transport, new
         self._level(self.look()["level"])
-        if changed and self.state == "playing" and self.playing:
+        if changed and self.state == "playing" and self.playing and self.due is None:
             self.cmd_play(self.playing["item"], self.look()["position"], self.rest)
 
     def _level(self, level):
@@ -122,7 +157,11 @@ class NetworkSpeaker:
         s = self.song(int(item["path"].removeprefix("stream:")), self.transport, self)
         return {**s, "url": f"{s['url']}?n={self.count}", "item": item}
 
-    def cmd_play(self, item: dict, position: float = 0.0, upcoming=(), **_):
+    def cmd_play(self, item: dict, position: float = 0.0, upcoming=(), at: float | None = None, group=(), gaps=False, **_):
+        """`at` is the moment, by this server's clock, when `position` should be heard beside
+        others. `group` are speakers of the same make that will follow this one."""
+        self.following, self.group, self.gaps, self.later = False, list(group), gaps, None
+        self.due = None if at is None else at - position
         self.state, self.rest, self.next = "playing", list(upcoming), None
         for i, x in enumerate([item, *upcoming]):
             try:
@@ -135,8 +174,15 @@ class NetworkSpeaker:
             return self.emit("ended")
         self.rest = [item, *upcoming][i + 1:]
         position = position if i == 0 else 0.0
-        self.start(song, position)
+        if at is not None:
+            if i:
+                self.due = at
+            at -= self.trim + self.SLOW
+            if (late := time.monotonic() - at) > 0.3:
+                position, at = position + late, None
         self.playing = song
+        if self.start(song, position, at) is False:
+            return
         self._told(position)
         self._line_up()
 
@@ -148,11 +194,13 @@ class NetworkSpeaker:
 
     def _line_up(self):
         """Tell the speaker about the next song, so that it can join it without a gap."""
-        want = self.rest[0] if self.rest else None
+        want = self.rest[0] if self.rest and not self._apart(self.rest[0]) else None
         if (self.next and self.next["item"]) == want:
             return
         self.next = None
-        while self.rest:
+        while want and self.rest:
+            if self._apart(self.rest[0]):
+                break
             try:
                 self.next = self._prepare(self.rest[0])
                 break
@@ -161,9 +209,32 @@ class NetworkSpeaker:
         self.follow(self.next)
 
     def cmd_upcoming(self, after: str, items: list, **_):
-        if self.playing and self.playing["item"]["token"] == after:
+        """What follows a song. Beside others, this speaker may be a moment behind or ahead."""
+        if not self.playing or self.state == "stopped":
+            return
+        now, tokens = self.playing["item"]["token"], [x["token"] for x in items]
+        if now == after:
             self.rest = list(items)
             self._line_up()
+        elif now in tokens:
+            self.rest = list(items[tokens.index(now) + 1:])
+            self._line_up()
+        else:
+            self.later = (after, items)
+
+    def cmd_due(self, token: str, due: float, **_):
+        """When the player that leads began this song. Set off again if this one is far from it."""
+        if self.playing and self.due is not None and self.playing["item"]["token"] == token:
+            if abs(due - self.due) > 0.4 and self.state == "playing":
+                at = time.monotonic() + 1.5
+                self.cmd_play(self.playing["item"], at - due, self.rest, at=at, group=self.group, gaps=self.gaps)
+            else:
+                self.due = due
+
+    def cmd_join(self, leader: str, **_):
+        """Follow another speaker of the same make, which takes all commands but the volume."""
+        self.following, self.state, self.playing, self.next, self.due = True, "stopped", None, None, None
+        self.join(leader)
 
     def cmd_pause(self, **_):
         if self.state == "playing":
@@ -179,11 +250,15 @@ class NetworkSpeaker:
             self.emit("resumed")
 
     def cmd_seek(self, position: float, **_):
-        if self.playing:
+        if self.playing and self.state != "stopped":
             self.seek(max(0.0, min(position, self.playing["about"]["duration"] - 1)))
 
     def cmd_stop(self, **_):
-        if self.playing:
+        self.due = None
+        if self.following:
+            self.following = False
+            self.leave()
+        elif self.playing:
             self.state, self.playing, self.next = "stopped", None, None
             self.stop()
         self.level = None  # no more need to watch it
@@ -200,12 +275,23 @@ class NetworkSpeaker:
         if self.state == "stopped" or not self.playing:
             return
         if self.next and now["url"] == self.next["url"]:
+            if self.due is not None:
+                self.due += self.playing["about"]["duration"]
             self.playing, self.next, self.rest = self.next, None, self.rest[1:]
             self._told(now["position"])  # the answer to this brings the next songs
+            if self.later and self.later[0] == self.playing["item"]["token"]:
+                later, self.later = self.later, None
+                self.cmd_upcoming(*later)
+            return
         elif now["url"] and now["url"] != self.playing["url"] and now["state"] == "playing":
             self.state, self.playing, self.next = "stopped", None, None
             return self.emit("error", kind="device", token=None, message=f"Something else was started on {self.name}.")
-        if now["state"] == "stopped":
+        if now["state"] == "stopped" or (self._until_gap() or 1) < 0:
+            if self.due is not None and (self.next or self.rest):
+                item = (self.next or {}).get("item") or self.rest[0]
+                due = self.due + self.playing["about"]["duration"] + (GAP if self._apart(item) else 0)
+                rest, self.next = self.rest[1:], None
+                return self.cmd_play(item, 0.0, rest, at=max(due, time.monotonic()), group=self.group, gaps=self.gaps)
             if self.next:  # it did not carry on by itself
                 item, self.next = self.next["item"], None
                 return self.cmd_play(item, 0.0, self.rest[1:])
@@ -229,7 +315,6 @@ class Sonos(NetworkSpeaker):
     MP3 = True
     _WHERE = {"AVTransport": "/MediaRenderer/AVTransport/Control", "RenderingControl": "/MediaRenderer/RenderingControl/Control",
               "ZoneGroupTopology": "/ZoneGroupTopology/Control"}
-    lead = None  # the player that leads the group this one is in; transport commands go there
 
     @classmethod
     def call(cls, host: str, service: str, action: str, **args) -> dict:
@@ -277,7 +362,7 @@ class Sonos(NetworkSpeaker):
         return found
 
     def _transport(self, action, **args):
-        return self.call(self.lead or self.host, "AVTransport", action, InstanceID=0, **args)
+        return self.call(self.host, "AVTransport", action, InstanceID=0, **args)
 
     def _about(self, s) -> str:
         i = s["info"]
@@ -289,10 +374,40 @@ class Sonos(NetworkSpeaker):
                 + '<upnp:class>object.item.audioItem.musicTrack</upnp:class>'
                 f'<res protocolInfo="http-get:*:{s["type"]}:*">{escape(s["url"])}</res></item></DIDL-Lite>')
 
-    def start(self, song, position):
-        group = next((g for g in self.groups(self.host) if any(m["uid"] == self.uid for m in g)), None)
-        self.lead = group[0]["host"] if group else None  # music goes to the whole group, as set up in the Sonos app
+    def _mine(self) -> list[dict]:
+        """The group this player is in, the leader first."""
+        return next((g for g in self.groups(self.host) if any(m["uid"] == self.uid for m in g)), [])
+
+    def leave(self):
+        self._transport("BecomeCoordinatorOfStandaloneGroup")
+
+    def join(self, leader):
+        for wait in (0.2, 0.4, 0.8, 1.5, 2.0, 0):  # the leader may still be leaving a group of its own
+            groups = self.groups(self.host)
+            group = next((g for g in groups if g[0]["uid"] == leader), None)
+            if group and any(m["uid"] == self.uid for m in group):
+                return
+            if group:
+                self._transport("SetAVTransportURI", CurrentURI=f"x-rincon:{leader}", CurrentURIMetaData="")
+                return
+            time.sleep(wait)
+        raise Refused("It could not join the other Sonos players.")
+
+    def start(self, song, position, at=None):
+        """Only the chosen players play: whoever else is in this one's group is let go."""
+        group = self._mine()
+        if group and group[0]["uid"] != self.uid:
+            self.leave()
+            time.sleep(0.2)
+        else:
+            for m in group[1:]:
+                if m["uid"] not in self.group and m["host"]:
+                    self.call(m["host"], "AVTransport", "BecomeCoordinatorOfStandaloneGroup", InstanceID=0)
         self._transport("SetAVTransportURI", CurrentURI=song["url"], CurrentURIMetaData=self._about(song))
+        if at is not None and position % 1:  # it can only seek to whole seconds
+            at, position = at + math.ceil(position) - position, math.ceil(position)
+        if not self._hold(at):
+            return False
         self._transport("Play", Speed=1)
         if position > 1:
             self.seek(position)
@@ -326,7 +441,7 @@ class Sonos(NetworkSpeaker):
                 "level": int(level)}
 
     def hang_up(self):
-        self.lead = None
+        pass  # every question is a connection of its own
 
 
 # -- Chromecast --------------------------------------------------------------
@@ -471,6 +586,7 @@ class Chromecast(NetworkSpeaker):
     APP = "CC1AD845"  # Google's own media player, which every Chromecast has
     link: Channel | None = None
     ours = False
+    SLOW = 0.8
 
     @classmethod
     def ask(cls, host: str) -> list[dict]:
@@ -528,8 +644,10 @@ class Chromecast(NetworkSpeaker):
             raise Refused("The Chromecast is no longer playing this.")
         return c.ask(c.app, Channel.MEDIA, {"type": message, "mediaSessionId": c.media["mediaSessionId"], **more})
 
-    def start(self, song, position):
+    def start(self, song, position, at=None):
         c = self._player()
+        if not self._hold(at):
+            return False
         c.media = None
         c.ask(c.app, Channel.MEDIA, {"type": "QUEUE_LOAD", "items": [self._item(song, startTime=position)], "startIndex": 0,
                                      "repeatMode": "REPEAT_OFF", "currentTime": position}, 20)

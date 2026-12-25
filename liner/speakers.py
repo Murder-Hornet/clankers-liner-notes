@@ -30,6 +30,7 @@ class Speaker:
         self.devices: list[dict] = []
         self.effects = self.sync = self.volume = False  # older desktop apps cannot do these
         self.headless = False  # a player without a screen: liner-player
+        self.version: str | None = None
         self.outbox: asyncio.Queue | None = None  # None while not connected
         self.listed = threading.Event()
         self.leaving: asyncio.TimerHandle | None = None
@@ -125,6 +126,7 @@ class Speakers:
             s.name, s.devices = str(hello["name"])[:80] or "Computer", _devices(hello["devices"])
             for what in ("effects", "sync", "volume", "headless"):
                 setattr(s, what, bool(hello.get(what)))
+            s.version = v if re.fullmatch(r"[\d.]{1,20}", v := str(hello.get("version"))) else None
             same = s.session == hello["session"] and hello.get("seen") == s.sent
             s.session = hello["session"]
             if s.leaving:

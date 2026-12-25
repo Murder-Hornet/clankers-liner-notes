@@ -25,7 +25,7 @@ export async function act(path, body = {}) {
   }
 }
 
-export const store = { player: null, scan: null, receiver: null, effects: null, hello: null, online: false, at: 0 };
+export const store = { player: null, scan: null, receiver: null, effects: null, hello: null, update: null, online: false, at: 0 };
 const listeners = {};
 export const on = (name, fn) => (listeners[name] ||= []).push(fn);
 export const fire = (name, data) => (listeners[name] || []).forEach(fn => fn(data));
@@ -55,10 +55,12 @@ function connect() {
     if (m.hello) {
       if (store.hello && store.hello.version !== m.hello.version) location.reload();
       store.hello = m.hello;
+      store.update = m.update;
       store.online = true;
       retry = 500;
       fire("online");
     }
+    if (m.update && !m.hello) { store.update = m.update; fire("update"); }
     if (m.scan) { store.scan = m.scan; fire("scan"); }
     if (m.player) setPlayer(m.player);
     if ("receiver" in m) setReceiver(m.receiver);

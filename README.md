@@ -222,9 +222,9 @@ run the same command again.
 
 ### Several rooms in step
 
-Choose an output, then press **Add room** at others: the server's own, desktop apps and `liner-player`s, one
-output for each computer. They share one queue. The main volume moves all rooms and keeps their balance; each
-room also has its own.
+Under **Play on**, press an output to play only there, or tick several: the server's own, desktop apps,
+`liner-player`s, Sonos and Chromecast, one output for each computer. They share one queue. Each has its own volume,
+and the main volume moves them all and keeps their balance.
 
 There is no multicast, which many Wi-Fi networks carry badly. Each player fetches the song by itself, measures
 the server's clock, and is told the moment the song starts. It compares that with what its sound card is
@@ -247,10 +247,28 @@ so they must be able to reach its port 4680.
 - Sent as FLAC: up to 48 kHz for Sonos and 96 kHz for Chromecast. Higher rates are converted. MP3 (Sonos) or
   Opus (Chromecast) can be chosen for weak Wi-Fi.
 - The next song is handed over early, so that the speaker can follow on without a gap if it supports that.
-- The volume is the speaker's own. If a Sonos player is grouped in the Sonos app, the whole group plays.
-- Effects do not apply, and they cannot play in step with other rooms here.
+- The volume is the speaker's own.
+- Tick several Sonos players and they are joined as a Sonos group, exactly together. Only the players you tick play:
+  others that were grouped with them in the Sonos app are let go.
+- Beside a Chromecast or players of another kind, a speaker is started at the same moment but keeps its own time.
+  Expect a few tenths of a second between them. **Timing** moves one earlier or later.
+- Effects do not apply to them.
 
 This was built from the protocols and tested with simulated devices (`tests/fake_speakers.py`).
+
+## Updating the server
+
+**Settings → Versions and updates** shows which version the server, the desktop app and the players run. Once a day the
+server asks GitHub whether there is a newer version, and **Check for server updates** asks right away. Only that question
+is sent, and the daily check can be switched off there.
+
+**Update server** downloads the new version, installs it and restarts. The music stops meanwhile. If the new version does
+not start, the previous one is put back. Your index, playlists and settings are not touched, but changes you made to the
+program's own files are replaced. Anybody who can open the app can press the button; it only ever installs this project's
+`main` branch.
+
+It works for servers set up with `packaging/install-server.sh` from a download. In a Git checkout, run `git pull` and
+`packaging/install-server.sh` instead.
 
 ## Discord status
 

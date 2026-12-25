@@ -616,3 +616,11 @@ a.pick small { display: block; color: var(--dim, inherit); overflow-wrap: anywhe
 .volume.room { width: min(320px, 100%); padding: 4px 0; }
 .find { margin-top: 10px; }
 .find input { flex: 1; min-width: 0; }
+.device .tick { flex: none; width: 40px; min-height: 44px; display: grid; place-items: center; cursor: pointer; }
+.device .tick input { width: 20px; height: 20px; accent-color: var(--lamp); cursor: inherit; }
+.device .line .pick { padding-left: 4px; }
+.versions-info .line { align-items: baseline; }
+.versions-info .line .grow { display: grid; }
+.versions-info .v { font-variant-numeric: tabular-nums; }
+.versions-info .bad { color: var(--bad); }
+body > .update + .update { display: none; }
